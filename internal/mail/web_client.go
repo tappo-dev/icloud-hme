@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"strings"
 	"time"
 
@@ -16,6 +15,8 @@ import (
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 	"github.com/google/uuid"
+
+	"icloud-hme/internal/websession"
 )
 
 // WebClientBuildNumber 是与浏览器一致的 mccgateway 邮件接口构建号。
@@ -32,17 +33,23 @@ type WebClient struct {
 }
 
 // NewWebClient 创建一个 Web 邮件客户端。
-func NewWebClient(cookies map[string]string, dsid, host string) *WebClient {
-	jar := tls_client.NewCookieJar()
+func NewWebClient(cookies map[string]string, dsid, host, gateway, proxy string) (*WebClient, error) {
+	if !websession.TrustedEndpoint(gateway) {
+		return nil, fmt.Errorf("无效的 iCloud 邮件服务地址")
+	}
 	options := []tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(30),
 		tls_client.WithClientProfile(profiles.Chrome_146),
-		tls_client.WithCookieJar(jar),
 		tls_client.WithNotFollowRedirects(),
 	}
 
-	httpc, _ := tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
-
+	if proxy != "" {
+		options = append(options, tls_client.WithProxyUrl(proxy))
+	}
+	httpc, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
+	if err != nil {
+		return nil, err
+	}
 	if host == "" {
 		host = "icloud.com"
 	}
@@ -55,34 +62,11 @@ func NewWebClient(cookies map[string]string, dsid, host string) *WebClient {
 		httpc:    httpc,
 	}
 
-	// 设置 Cookie 到所有相关域名(确保跨域请求能传递 Cookie)
-	if len(cookies) > 0 {
-		suffix := "icloud.com"
-		if host == "icloud.com.cn" {
-			suffix = "icloud.com.cn"
-		}
-		domains := []string{
-			"https://setup." + suffix,
-			"https://www." + suffix,
-			"https://p217-mccgateway." + suffix,
-			"https://p217-maildomainws." + suffix,
-		}
-		for _, domain := range domains {
-			u, _ := url.Parse(domain)
-			httpCookies := make([]*http.Cookie, 0, len(cookies))
-			for k, v := range cookies {
-				httpCookies = append(httpCookies, &http.Cookie{
-					Name:  k,
-					Value: v,
-					Path:  "/",
-				})
-			}
-			jar.SetCookies(u, httpCookies)
-		}
-	}
-
-	return c
+	c.mccGatewayURL = strings.TrimRight(gateway, "/")
+	return c, nil
 }
+
+func (c *WebClient) Close() { c.httpc.CloseIdleConnections() }
 
 // origin 返回当前账号对应的 Web Origin。
 func (c *WebClient) origin() string {
@@ -91,6 +75,7 @@ func (c *WebClient) origin() string {
 
 // setCommonHeaders 设置与浏览器一致的通用请求头。
 func (c *WebClient) setCommonHeaders(req *http.Request) {
+	req.Header.Set("Cookie", websession.Header(c.cookies))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", c.origin())
 	req.Header.Set("Referer", c.origin()+"/")
@@ -111,58 +96,6 @@ func (c *WebClient) withParams(rawURL string) string {
 		rawURL, sep, WebClientBuildNumber, WebClientBuildNumber, c.clientID, c.dsid)
 }
 
-// resolveMccGateway 从 validate 响应中获取 mccgateway URL。
-func (c *WebClient) resolveMccGateway() error {
-	if c.mccGatewayURL != "" {
-		return nil
-	}
-
-	setupURL := "https://setup." + c.host + "/setup/ws/1/validate"
-	req, err := http.NewRequest("POST", c.withParams(setupURL), nil)
-	if err != nil {
-		return err
-	}
-	c.setCommonHeaders(req)
-
-	resp, err := c.httpc.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("validate 失败: HTTP %d - %s", resp.StatusCode, truncate(string(body), 200))
-	}
-
-	var parsed struct {
-		Webservices struct {
-			Mccgateway struct {
-				URL string `json:"url"`
-			} `json:"mccgateway"`
-		} `json:"webservices"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return fmt.Errorf("解析 validate 响应失败: %w", err)
-	}
-
-	mccURL := parsed.Webservices.Mccgateway.URL
-	if mccURL == "" {
-		return fmt.Errorf("未找到 mccgateway URL,响应: %s", truncate(string(body), 200))
-	}
-	if !strings.HasPrefix(mccURL, "https://") {
-		mccURL = "https://" + mccURL
-	}
-	// 去掉端口号(如 :443)——tls-client 的 cookie jar 按不带端口的 host 存储 Cookie,
-	// 带端口的 URL 会导致 Cookie 无法附加,返回 403。
-	if u, err := url.Parse(mccURL); err == nil && u.Host != "" {
-		u.Host = u.Hostname()
-		mccURL = u.String()
-	}
-	c.mccGatewayURL = strings.TrimRight(mccURL, "/")
-	return nil
-}
-
 // threadSearchResp 是 thread/search 接口的响应结构。
 type threadSearchResp struct {
 	TotalThreadsReturned int `json:"totalThreadsReturned"`
@@ -177,10 +110,6 @@ type threadSearchResp struct {
 
 // search 执行 thread/search 请求,返回解析后的邮件列表。
 func (c *WebClient) search(payload string) ([]Message, error) {
-	if err := c.resolveMccGateway(); err != nil {
-		return nil, err
-	}
-
 	searchURL := c.withParams(c.mccGatewayURL + "/mailws2/v1/thread/search")
 	req, err := http.NewRequest("POST", searchURL, strings.NewReader(payload))
 	if err != nil {
@@ -194,9 +123,13 @@ func (c *WebClient) search(payload string) ([]Message, error) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	websession.Apply(c.cookies, resp, time.Now())
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("获取邮件失败: HTTP %d - %s", resp.StatusCode, truncate(string(body), 300))
+		return nil, websession.HTTPError(resp.StatusCode)
 	}
 	if strings.Contains(string(body), `"success":false`) {
 		return nil, fmt.Errorf("获取邮件失败: %s", truncate(string(body), 300))

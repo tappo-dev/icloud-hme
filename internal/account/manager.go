@@ -5,6 +5,7 @@
 package account
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,6 +22,10 @@ import (
 
 // Account 描述一个 iCloud 账号。
 type Account struct {
+	WebSession  WebHealth   `json:"web_session"`
+	WebFailures int         `json:"web_failures,omitempty"`
+	gate        *sync.Mutex // identity also acts as the in-flight session generation
+
 	ID            string            `json:"id"`
 	Name          string            `json:"name"`
 	RealEmail     string            `json:"real_email"`
@@ -53,6 +58,7 @@ type Manager struct {
 	accounts map[string]*Account
 	dataDir  string
 	dataFile string
+	probe    sessionProbe
 	imapPool *mail.Pool // IMAP 长连接池
 }
 
@@ -87,7 +93,7 @@ func NewManager(dataDir string) (*Manager, error) {
 		accounts: make(map[string]*Account),
 		dataDir:  dataDir,
 		dataFile: filepath.Join(dataDir, "accounts.json"),
-		imapPool: mail.NewPool(),
+		imapPool: mail.NewPool(), probe: probeApple,
 	}
 	if err := m.load(); err != nil {
 		return nil, err
@@ -142,14 +148,31 @@ func (m *Manager) save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.dataFile, raw, 0600)
+	// Write a private sibling file; never truncate the last good credentials.
+	f, err := os.CreateTemp(m.dataDir, ".accounts-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(name, m.dataFile)
 }
 
 // ParseCookieInput 解析 Cookie 输入,支持两种格式:
 //   - Header String: "name1=value1; name2=value2; ..."
 //   - JSON: {"name1":"value1","name2":"value2"}
 //
-// 空输入返回错误。
+// 值两端的双引号会被去掉。空输入返回错误。
 func ParseCookieInput(raw string) (map[string]string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -162,7 +185,7 @@ func ParseCookieInput(raw string) (map[string]string, error) {
 		if err := json.Unmarshal([]byte(raw), &cookies); err == nil && cookies != nil {
 			out := make(map[string]string, len(cookies))
 			for k, v := range cookies {
-				if v != "" {
+				if v = normalizeCookieValue(v); v != "" {
 					out[k] = v
 				}
 			}
@@ -181,7 +204,7 @@ func ParseCookieInput(raw string) (map[string]string, error) {
 			continue
 		}
 		name := strings.TrimSpace(part[:idx])
-		value := strings.TrimSpace(part[idx+1:])
+		value := normalizeCookieValue(part[idx+1:])
 		if name != "" {
 			cookies[name] = value
 		}
@@ -190,6 +213,14 @@ func ParseCookieInput(raw string) (map[string]string, error) {
 		return nil, fmt.Errorf("无法解析 Cookie 输入,请提供 Header String 或 JSON 格式")
 	}
 	return cookies, nil
+}
+
+// normalizeCookieValue 去掉 Cookie 值两端的空白和双引号。
+//
+// 浏览器复制出的值常带引号(如 "v=1:s=1:d=123"),保留会让 dsid 解析出 `123"`,
+// Web 邮件接口因此失败;hme.Client 发送时会自行补回引号。
+func normalizeCookieValue(v string) string {
+	return strings.Trim(strings.TrimSpace(v), `"`)
 }
 
 // AddAccount 添加一个账号。cookieInput 可为空,后续可通过 /login 获取。
@@ -209,11 +240,15 @@ func (m *Manager) AddAccount(name, cookieInput, host, proxy string) (*Account, e
 	m.mu.Lock()
 	m.accounts[acc.ID] = acc
 	saveErr := m.save()
+	if saveErr != nil {
+		delete(m.accounts, acc.ID)
+	}
+	result := copyAccount(acc)
 	m.mu.Unlock()
 	if saveErr != nil {
 		return nil, saveErr
 	}
-	return acc, nil
+	return result, nil
 }
 
 // AddAccountWithInput 添加账号(带完整校验)。
@@ -242,11 +277,15 @@ func (m *Manager) AddAccountWithInput(input AddAccountInput) (Summary, error) {
 	m.mu.Lock()
 	m.accounts[acc.ID] = acc
 	saveErr := m.save()
+	if saveErr != nil {
+		delete(m.accounts, acc.ID)
+	}
+	result := copyAccount(acc)
 	m.mu.Unlock()
 	if saveErr != nil {
 		return Summary{}, saveErr
 	}
-	return acc.Summary(), nil
+	return result.Summary(), nil
 }
 
 // newAccount 构造账号;cookieInput 非空时在锁外对快照执行会话校验。
@@ -283,41 +322,32 @@ func (m *Manager) newAccount(name, icloudEmail, cookieInput, host, proxy string)
 
 // validateCookies 用 Cookie 校验会话并填充账号身份(在锁外对快照操作)。
 func (a *Account) validateCookies() {
-	host := a.Host
-	if host == "" {
-		host = "icloud.com"
+	base := cloneCookies(a.Cookies)
+	client, err := hme.NewClient(a.Cookies, a.Host, a.Proxy, false)
+	if err == nil {
+		defer client.Close()
+		err = client.ValidateWebSession(context.Background())
 	}
-	client, err := hme.NewClient(a.Cookies, host, a.Proxy, false)
-	if err != nil {
-		a.Status = "error"
-		a.LastError = truncate(err.Error(), 300)
-		return
-	}
-	if err := client.ValidateSession(); err != nil {
-		// validate 即使失败也可能通过 Set-Cookie 刷新部分会话状态。
+	var info *hme.AccountInfo
+	if err == nil {
+		info = client.AccountInfo()
 		a.Cookies = client.Cookies
-		a.Status = "error"
-		a.LastError = truncate(err.Error(), 300)
-		return
-	}
-	// 显式接收 validate 刷新的 Cookie，不依赖传入 map 的引用关系。
-	a.Cookies = client.Cookies
-	a.Status = "active"
-	if info := client.AccountInfo(); info != nil {
-		a.RealEmail = firstNonEmpty(info.AppleID, info.PrimaryEmail)
-		if a.ICloudEmail == "" {
-			a.ICloudEmail = deriveICloudEmail(info)
-		}
-	}
-	if aliases, err := client.ListAliases(); err == nil {
-		a.AliasTotal = len(aliases)
-		for _, al := range aliases {
-			if al.Active {
-				a.AliasActive++
+		if aliases, e := client.ListAliases(); e == nil {
+			a.AliasTotal = len(aliases)
+			for _, al := range aliases {
+				if al.Active {
+					a.AliasActive++
+				}
 			}
 		}
 	}
-	a.LastValidated = time.Now().Format(time.RFC3339)
+	a.observe(base, info, err, time.Now())
+	if err != nil {
+		a.Status = "error"
+	} else {
+		a.Status = "active"
+		a.updateIdentity(info)
+	}
 }
 
 // UpdateMetadata 编辑账号基本信息(名称、iCloud 邮箱、主机),至少提供一个字段。
@@ -354,6 +384,7 @@ func (m *Manager) UpdateMetadata(id string, input UpdateAccountInput) (Summary, 
 	if !ok {
 		return Summary{}, fmt.Errorf("账号不存在: %s", id)
 	}
+	old := *acc
 	if name != nil {
 		acc.Name = *name
 	}
@@ -361,9 +392,13 @@ func (m *Manager) UpdateMetadata(id string, input UpdateAccountInput) (Summary, 
 		acc.ICloudEmail = *email
 	}
 	if host != nil {
+		if acc.Host != *host {
+			acc.invalidateWeb()
+		}
 		acc.Host = *host
 	}
 	if err := m.save(); err != nil {
+		*acc = old
 		return Summary{}, err
 	}
 	return acc.Summary(), nil
@@ -381,8 +416,13 @@ func (m *Manager) UpdateProxy(id, proxy string) (Summary, error) {
 	if !ok {
 		return Summary{}, fmt.Errorf("账号不存在: %s", id)
 	}
+	old := *acc
+	if acc.Proxy != proxy {
+		acc.invalidateWeb()
+	}
 	acc.Proxy = proxy
 	if err := m.save(); err != nil {
+		*acc = old
 		return Summary{}, err
 	}
 	return acc.Summary(), nil
@@ -465,91 +505,29 @@ func statusRank(status string) int {
 	}
 }
 
-// HMEClient 为指定账号创建一个新的 HME 客户端。
-// 必须有有效的 Cookie 才能使用 HME 功能。
-func (m *Manager) HMEClient(id string, verbose bool) (*hme.Client, error) {
-	m.mu.RLock()
-	acc, ok := m.accounts[id]
-	var snap *Account
-	if ok {
-		snap = copyAccount(acc)
-	}
-	m.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("账号不存在: %s", id)
-	}
-	if len(snap.Cookies) == 0 {
-		return nil, fmt.Errorf("账号未配置 Cookie，无法使用 HME 功能")
-	}
-	return hme.NewClient(snap.Cookies, snap.Host, snap.Proxy, verbose)
-}
-
-// HMEClientWithPassword 为指定账号创建一个新的 HME 客户端,使用账号密码登录。
-// 登录成功后会自动获取 Cookie 并保存到账号配置。
-func (m *Manager) HMEClientWithPassword(id, password string, otpProvider hme.OTPProvider) (*hme.Client, error) {
-	m.mu.RLock()
-	acc, ok := m.accounts[id]
-	var snap *Account
-	if ok {
-		snap = copyAccount(acc)
-	}
-	m.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("账号不存在: %s", id)
-	}
-
-	email := snap.ICloudEmail
-	if email == "" {
-		email = snap.RealEmail
-	}
-	if email == "" {
-		return nil, fmt.Errorf("账号未设置邮箱地址")
-	}
-
-	client, err := hme.NewClient(nil, snap.Host, snap.Proxy, true)
+// LoginAccount authenticates interactively; never persist the password or OTP.
+func (m *Manager) LoginAccount(id, password string, otp hme.OTPProvider) (Summary, error) {
+	snap, err := m.acquire(id, replaceSession)
 	if err != nil {
-		return nil, err
+		return Summary{}, err
 	}
-
-	if err := client.Login(email, password, otpProvider); err != nil {
-		return nil, err
+	defer snap.gate.Unlock()
+	email := firstNonEmpty(snap.ICloudEmail, snap.RealEmail)
+	if email == "" {
+		return Summary{}, fmt.Errorf("账号未设置邮箱地址")
 	}
-
-	// 先保存 accountLogin 返回的 Cookie，随后通过 validate 刷新会话并再次持久化。
-	// 国区与美区都走同一条刷新链路，避免只保存登录阶段的临时 token。
-	if err := m.SaveCookies(id, client.Cookies); err != nil {
-		return nil, err
+	client, err := hme.NewClient(nil, snap.Host, snap.Proxy, false)
+	if err != nil {
+		return Summary{}, err
 	}
-	if err := client.ValidateSession(); err != nil {
-		// validate 的失败响应也可能携带 Set-Cookie，尽量保留服务端最新状态。
-		_ = m.SaveCookies(id, client.Cookies)
-		return nil, err
+	defer client.Close()
+	if err = client.Login(email, password, otp); err != nil {
+		return Summary{}, err
 	}
-
-	// 保存 validate 刷新后的 Cookie 和账号状态。
-	m.mu.Lock()
-	cur, ok := m.accounts[id]
-	if !ok {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("账号不存在: %s", id)
+	if err = client.ValidateWebSession(context.Background()); err != nil {
+		return Summary{}, err
 	}
-	cur.Cookies = cloneCookies(client.Cookies)
-	cur.Status = "active"
-	cur.LastValidated = time.Now().Format(time.RFC3339)
-	cur.LastError = ""
-	if info := client.AccountInfo(); info != nil {
-		cur.RealEmail = firstNonEmpty(info.AppleID, info.PrimaryEmail)
-		if cur.ICloudEmail == "" {
-			cur.ICloudEmail = deriveICloudEmail(info)
-		}
-	}
-	saveErr := m.save()
-	m.mu.Unlock()
-	if saveErr != nil {
-		return nil, saveErr
-	}
-
-	return client, nil
+	return m.commit(snap, client.Cookies, client.AccountInfo(), nil, true)
 }
 
 // MailClient 为指定账号创建 IMAP 邮件客户端(每次新建, 不走连接池)。
@@ -671,34 +649,6 @@ func (m *Manager) SetMailbox(id string, config MailboxConfig) error {
 	return m.save()
 }
 
-// WebMailClient 为指定账号创建 Web 邮件客户端。
-// 使用 Cookie 认证，无需 App Password。
-func (m *Manager) WebMailClient(id string) (*mail.WebClient, error) {
-	m.mu.RLock()
-	acc, ok := m.accounts[id]
-	var snap *Account
-	if ok {
-		snap = copyAccount(acc)
-	}
-	m.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("账号不存在: %s", id)
-	}
-	if len(snap.Cookies) == 0 {
-		return nil, fmt.Errorf("账号未配置 Cookie，无法读取邮件")
-	}
-	// 从 cookies 中获取 dsid
-	dsid := ""
-	if v, ok := snap.Cookies["X-APPLE-WEBAUTH-USER"]; ok {
-		// 解析 "v=1:s=1:d=22789132008" 格式
-		parts := strings.Split(v, ":d=")
-		if len(parts) == 2 {
-			dsid = parts[1]
-		}
-	}
-	return mail.NewWebClient(snap.Cookies, dsid, snap.Host), nil
-}
-
 // SetAppPassword 设置 iCloud 邮箱和 App 专用密码,并测试 IMAP 连接。
 func (m *Manager) SetAppPassword(id, icloudEmail, appPassword string) error {
 	if icloudEmail == "" {
@@ -741,83 +691,27 @@ func (m *Manager) SetAppPassword(id, icloudEmail, appPassword string) error {
 	return nil
 }
 
-// SaveCookies 保存指定账号的最新 Cookie（HMEClient 操作后刷新的 token）。
-// 用于客户端 validate/操作过程中从 Set-Cookie 获取了新 token 后持久化。
-func (m *Manager) SaveCookies(id string, cookies map[string]string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	acc, ok := m.accounts[id]
-	if !ok {
-		return fmt.Errorf("账号不存在: %s", id)
-	}
-	acc.Cookies = cloneCookies(cookies)
-	return m.save()
-}
-
-// UpdateCookies 更新指定账号的 Cookie,并自动校验会话有效性。
+// UpdateCookies validates the proposed replacement before discarding working credentials.
 func (m *Manager) UpdateCookies(id string, cookies map[string]string) error {
 	if len(cookies) == 0 {
 		return fmt.Errorf("cookies 不能为空")
 	}
-	m.mu.RLock()
-	acc, ok := m.accounts[id]
-	var snap *Account
-	if ok {
-		snap = copyAccount(acc)
-	}
-	m.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("账号不存在: %s", id)
-	}
-
-	// 自动校验 Cookie 是否有效(锁外对快照操作)
-	snap.Cookies = cookies
-	if snap.Host == "" {
-		snap.Host = "icloud.com"
-	}
-	client, err := hme.NewClient(cookies, snap.Host, snap.Proxy, false)
-	if err != nil {
-		snap.Status = "error"
-		snap.LastError = "创建客户端失败: " + err.Error()
-	} else if err := client.ValidateSession(); err != nil {
-		// validate 即使失败也可能通过 Set-Cookie 刷新部分会话状态。
-		snap.Cookies = client.Cookies
-		snap.Status = "error"
-		snap.LastError = "Cookie 校验失败: " + err.Error()
-	} else {
-		// 显式保存 validate 响应刷新的 Cookie，不依赖传入 map 的引用关系。
-		snap.Cookies = client.Cookies
-		snap.Status = "active"
-		snap.LastValidated = time.Now().Format(time.RFC3339)
-		snap.LastError = ""
-		if info := client.AccountInfo(); info != nil {
-			snap.RealEmail = firstNonEmpty(info.AppleID, info.PrimaryEmail)
-			if snap.ICloudEmail == "" {
-				snap.ICloudEmail = deriveICloudEmail(info)
-			}
-		}
-	}
-
-	m.mu.Lock()
-	cur, ok := m.accounts[id]
-	if !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("账号不存在: %s", id)
-	}
-	cur.Cookies = snap.Cookies
-	cur.Status = snap.Status
-	cur.LastValidated = snap.LastValidated
-	cur.LastError = snap.LastError
-	cur.RealEmail = snap.RealEmail
-	if cur.ICloudEmail == "" {
-		cur.ICloudEmail = snap.ICloudEmail
-	}
-	saveErr := m.save()
-	m.mu.Unlock()
+	snap, err := m.acquire(id, replaceSession)
 	if err != nil {
 		return err
 	}
-	return saveErr
+	defer snap.gate.Unlock()
+	candidate := *snap
+	candidate.Cookies = cloneCookies(cookies)
+	info, err := m.probe(context.Background(), &candidate)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidReplacement, err)
+	}
+	// Compare with the supplied values, not the previous login: importing a
+	// cookie is not itself a rotation issued by Apple.
+	snap.Cookies = cookies
+	_, err = m.commit(snap, candidate.Cookies, info, nil, true)
+	return err
 }
 
 // ---- 辅助函数 ----
@@ -858,11 +752,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
 }

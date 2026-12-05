@@ -118,6 +118,7 @@ func (c *Client) Login(username, password string, otpProvider OTPProvider) error
 	// 11. 保存 Cookie 到 Client
 	cookies := c.extractSessionCookies()
 	c.Cookies = cookies
+	c.httpc.SetCookieJar(nil) // export complete: use the same cookie source for subsequent Web requests
 	c.log("登录成功,获取到 %d 个 Cookie", len(cookies))
 	return nil
 }

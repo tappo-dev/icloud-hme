@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,6 +47,10 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) ListAccounts() []account.Summary { return f.accounts }
+
+func (f *fakeBackend) CheckWebSession(_ context.Context, id string) (account.Summary, error) {
+	return account.Summary{ID: id, WebSession: account.WebHealth{State: "valid"}}, nil
+}
 
 func (f *fakeBackend) AddAccount(in account.AddAccountInput) (account.Summary, error) {
 	f.addedInput = in

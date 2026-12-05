@@ -24,6 +24,12 @@ export interface AccountSummary {
   has_app_password: boolean
   has_proxy: boolean
   mailbox?: MailboxSummary
+  web_session?: {
+    state?: 'valid' | 'retry' | 'reauth'
+    last_check?: string
+    last_success?: string
+    last_rotation?: string
+  }
   last_validated: string
   status_message?: string
   created_at: string

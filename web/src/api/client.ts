@@ -38,7 +38,7 @@ interface RequestOptions extends Omit<RequestInit, 'body'> {
  * 唯一的 fetch 入口。
  *
  * 统一设置 Accept、JSON Content-Type 与 credentials: same-origin;
- * 非 GET/HEAD/OPTIONS 自动携带 X-CSRF-Token;401 触发 onUnauthorized 回调。
+ * 非 GET/HEAD/OPTIONS 自动携带 X-CSRF-Token;仅管理台 AUTH_REQUIRED 触发 onUnauthorized 回调。
  */
 export async function request<T>(
   path: string,
@@ -71,16 +71,16 @@ export async function request<T>(
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查服务状态')
   }
 
-  if (resp.status === 401) {
-    onUnauthorized?.()
-    unauthorizedHandler?.()
-  }
-
   let payload: ApiResponse<T>
   try {
     payload = (await resp.json()) as ApiResponse<T>
   } catch {
     throw new ApiError(resp.status, 'INVALID_RESPONSE', '网络连接失败，请检查服务状态')
+  }
+
+  if (resp.status === 401 && payload.code === 'AUTH_REQUIRED') {
+    onUnauthorized?.()
+    unauthorizedHandler?.()
   }
 
   if (!resp.ok || payload.success === false) {

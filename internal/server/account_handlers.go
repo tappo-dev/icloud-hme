@@ -208,3 +208,13 @@ func (s *Server) removeAccountHandler(c *gin.Context) {
 	}
 	ok(c, gin.H{"id": id})
 }
+
+// checkSessionHandler probes Apple; a completed check returns its health in Summary.
+func (s *Server) checkSessionHandler(c *gin.Context) {
+	sum, err := s.be.CheckWebSession(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		backendFail(c, err)
+		return
+	}
+	ok(c, sum)
+}

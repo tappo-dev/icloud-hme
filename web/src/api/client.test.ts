@@ -58,6 +58,13 @@ describe('api client', () => {
     await vi.waitFor(() => expect(onUnauthorized).toHaveBeenCalled())
   })
 
+  it.each(['UPSTREAM_UNAUTHORIZED', 'OTP_INVALID'])('上游 401 %s 不注销管理员', async (code) => {
+    const onUnauthorized = vi.fn()
+    server.use(http.get('/api/accounts', () => HttpResponse.json({ success: false, code }, { status: 401 })))
+    await expect(request('/api/accounts', undefined, onUnauthorized)).rejects.toMatchObject({ code })
+    expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
   it('GET 不带 CSRF,POST 自动带 CSRF', async () => {
     setCSRFToken('csrf-token-123')
     let getHeaders: Headers | undefined

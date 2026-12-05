@@ -21,7 +21,7 @@
 
 #### 方式一：下载二进制发布版（推荐）
 
-从 [GitHub Releases](https://github.com/xiaozhou26/icloud-hme/releases) 下载对应平台的二进制文件：
+从 [GitHub Releases](https://github.com/tappo-dev/icloud-hme/releases) 下载对应平台的二进制文件：
 
 | 平台 | 文件 |
 |---|---|
@@ -42,7 +42,7 @@ chmod +x icloud-hme_linux_amd64
 
 ```bash
 # 拉取镜像
-docker pull ghcr.io/xiaozhou26/icloud-hme:latest
+docker pull ghcr.io/tappo-dev/icloud-hme:latest
 
 # 运行（将本机 data 目录挂载进去）
 docker run -d \
@@ -50,7 +50,7 @@ docker run -d \
   -p 8081:8081 \
   -v /path/to/data:/app/data \
   -e ICLOUD_HME_ADMIN_PASSWORD='change-this-before-running-2026' \
-  ghcr.io/xiaozhou26/icloud-hme:latest
+  ghcr.io/tappo-dev/icloud-hme:latest
 ```
 
 > ⚠️ 上面的密码仅为示例，**不可照抄**，请务必更换为至少 8 字符的强密码。
@@ -61,7 +61,7 @@ docker run -d \
 
 ```bash
 # 前置要求: Go 1.26+、Node.js 22.12+
-git clone https://github.com/xiaozhou26/icloud-hme.git
+git clone https://github.com/tappo-dev/icloud-hme.git
 cd icloud-hme
 
 # 一键构建（安装前端依赖 → 前端测试 → 前端构建 → Go 测试 → 编译）
@@ -81,6 +81,7 @@ go build -o icloud-hme .
 |---|---|---|
 | `ICLOUD_HME_ADMIN_PASSWORD` | 管理员密码，**必填**，至少 8 字符 | 无（缺失时拒绝启动） |
 | `ICLOUD_HME_SESSION_TTL` | 会话有效期 | `12h`（范围 `15m`–`168h`） |
+| `ICLOUD_HME_KEEPALIVE_INTERVAL` | iCloud Web 空闲检查间隔；`0` 关闭后台任务，非零须 ≥ `1m` | `6h` |
 | `ICLOUD_HME_SECURE_COOKIE` | 通过 TLS 反向代理部署时设为 `true` | `false` |
 
 > **Breaking Change（v0.3+）**：升级后未设置 `ICLOUD_HME_ADMIN_PASSWORD` 将拒绝启动；
@@ -414,6 +415,8 @@ Cookie 认证可实现所有功能:创建别名、读取邮件、管理别名。
 - 创建/停用/激活/删除 HME 别名 ✅
 - 读取邮件 (通过 iCloud Web API,无需 App Password) ✅
 
+**Web 会话保活：** 有 Cookie 的账号默认在空闲 6 小时后接受轻量校验，多账号错峰执行。别名操作和 Web 读信也会保存 Apple 下发的新凭据；IMAP 不触碰 Web 会话。账号页可「立即检查」：验证成功表示当时可用，只有收到变化的认证 Cookie 才记录「凭据更新」，不保证延长 Apple 的有效期。网络故障、限流或不明确的 403 不会清除原凭据；后台会退避重试。明确失效则停止自动检查，需手动更新 Cookie 或登录并按需完成二次验证。关闭后台检查不影响手动检查及业务请求写回。请仅用一个服务进程管理同一数据目录。
+
 **获取 Cookie:**
 
 1. 使用浏览器登录 [icloud.com](https://www.icloud.com) 或 [icloud.com.cn](https://www.icloud.com.cn) (国区)
@@ -427,7 +430,7 @@ Cookie 认证可实现所有功能:创建别名、读取邮件、管理别名。
 - `X-APPLE-WEBAUTH-HSA-TRUST` — 设备信任 token
 - `X-APPLE-DS-WEB-SESSION-TOKEN` — 会话 token
 
-**注意:** 导出的 Cookie 值不要包含多余的引号或转义字符。
+**注意:** 导入时会自动去掉 Cookie 值两端的双引号(如 `"v=1:s=1:d=22789132008"`)；值中不要包含其他转义字符。
 
 ### 方式二: App Password 认证 (IMAP,优先读邮件)
 
@@ -500,7 +503,7 @@ icloud-hme/
 
 ### Q: 创建别名返回 401/403 错误?
 
-**A:** Cookie 已过期，需要重新获取。iCloud Cookie 有效期通常为 24 小时。
+**A:** 先在账号页「立即检查」；若明确提示需重新认证，请更新 Cookie 或重新登录。Cookie 的实际有效期由 Apple 决定。
 
 ### Q: 读取邮件返回超时?
 
@@ -546,7 +549,7 @@ GOOS=windows GOARCH=amd64 go build -o icloud-hme.exe .
 git tag v0.2.0 && git push origin --tags
 ```
 
-Actions 会自动构建多平台二进制、Docker 镜像（`ghcr.io/xiaozhou26/icloud-hme`）并创建 Release。
+Actions 会自动构建多平台二进制、Docker 镜像（`ghcr.io/tappo-dev/icloud-hme`）并创建 Release。
 
 ### 代码规范
 
@@ -581,7 +584,7 @@ A local management tool for Apple iCloud Hide My Email (HME) aliases, supporting
 
 #### Option 1: Binary (GitHub Releases)
 
-Download the latest binary from [GitHub Releases](https://github.com/xiaozhou26/icloud-hme/releases):
+Download the latest binary from [GitHub Releases](https://github.com/tappo-dev/icloud-hme/releases):
 
 | Platform | File |
 |---|---|
@@ -601,14 +604,14 @@ chmod +x icloud-hme_linux_amd64
 #### Option 2: Docker
 
 ```bash
-docker pull ghcr.io/xiaozhou26/icloud-hme:latest
+docker pull ghcr.io/tappo-dev/icloud-hme:latest
 
 docker run -d \
   --name icloud-hme \
   -p 8081:8081 \
   -v /path/to/data:/app/data \
   -e ICLOUD_HME_ADMIN_PASSWORD='change-this-before-running-2026' \
-  ghcr.io/xiaozhou26/icloud-hme:latest
+  ghcr.io/tappo-dev/icloud-hme:latest
 ```
 
 > The password above is only an example — do NOT copy it. Use a strong password with at least 8 characters.
@@ -616,7 +619,7 @@ docker run -d \
 #### Option 3: Build from source (Go 1.26+ and Node.js 22.12+)
 
 ```bash
-git clone https://github.com/xiaozhou26/icloud-hme.git
+git clone https://github.com/tappo-dev/icloud-hme.git
 cd icloud-hme
 
 # One-shot build (frontend deps → frontend test → frontend build → Go test → binary)
@@ -634,6 +637,7 @@ go build -o icloud-hme .
 |---|---|---|
 | `ICLOUD_HME_ADMIN_PASSWORD` | Admin password, **required**, min 8 chars | none (refuses to start) |
 | `ICLOUD_HME_SESSION_TTL` | Session TTL | `12h` (range `15m`–`168h`) |
+| `ICLOUD_HME_KEEPALIVE_INTERVAL` | Idle iCloud Web session check interval (`0` disables scheduled checks; minimum `1m`) | `6h` |
 | `ICLOUD_HME_SECURE_COOKIE` | Set `true` when deployed behind TLS | `false` |
 
 > **Breaking change (v0.3+)**: without `ICLOUD_HME_ADMIN_PASSWORD` the server refuses to start; all API endpoints now require login (`401 AUTH_REQUIRED`). Admin sessions are in-memory only and are lost on restart.

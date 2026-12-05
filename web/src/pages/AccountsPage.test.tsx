@@ -89,6 +89,22 @@ describe('AccountsPage', () => {
     expect(screen.queryByText(/cookie-secret|app-secret|proxy-secret/)).toBeNull()
   })
 
+  it('只检查所选账号并提示重新登录，不影响其他账号', async () => {
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: accounts })),
+      http.post('/api/accounts/acc_active/session/check', ({ request }) => {
+        expect(request.headers.get('X-CSRF-Token')).toBe('csrf-test')
+        return HttpResponse.json({ success: true, data: { ...accounts[0], web_session: { state: 'reauth' } } })
+      }),
+    )
+    renderPage()
+    const row = (await screen.findByText('活跃号')).closest('tr')!
+    expect(within(screen.getByText('等待号').closest('tr')!).getByRole('button', { name: '立即检查' })).toBeDisabled()
+    await userEvent.click(within(row).getByRole('button', { name: '立即检查' }))
+    expect(await within(row).findByText('需更新 Cookie 或重新登录')).toBeVisible()
+    expect(within(row).getByText('正常')).toBeVisible()
+  })
+
   it('添加账号:校验必填、请求期间禁用、成功刷新', async () => {
     let listData = accounts
     server.use(

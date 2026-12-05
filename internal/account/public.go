@@ -13,6 +13,7 @@ import (
 
 // Summary 是账号的安全公开表示,不含任何秘密字段。
 type Summary struct {
+	WebSession     WebHealth       `json:"web_session"`
 	ID             string          `json:"id"`
 	Name           string          `json:"name"`
 	RealEmail      string          `json:"real_email"`
@@ -33,6 +34,7 @@ type Summary struct {
 // Summary 返回账号的安全快照,忽略内部 LastError。
 func (a *Account) Summary() Summary {
 	s := Summary{
+		WebSession:     a.WebSession,
 		ID:             a.ID,
 		Name:           a.Name,
 		RealEmail:      a.RealEmail,

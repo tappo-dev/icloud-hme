@@ -192,6 +192,14 @@ X-CSRF-Token: <token>
 
 服务端会用 IMAP 连接验证凭据。成功返回 `Summary`；IMAP 验证失败返回 `502 UPSTREAM_FAILURE`。
 
+### 手动检查 iCloud Web 会话
+
+`POST /api/accounts/:id/session/check`，无需请求体，需要管理员会话和 `X-CSRF-Token`。只校验 Web 身份，不读取邮件或操作别名。
+
+检查完成返回 `200` 和账号 `Summary`。`data.web_session.state` 为 `valid`（有效）、`retry`（暂时无法确认）或 `reauth`（请更新 Cookie / 重新登录，暂停自动检查）。从未检查时状态字段可省略。`last_check`、`last_success`、`last_rotation` 分别表示检查、成功验证、认证 Cookie 值变化的时间，未知时省略；均不表示到期时间。只返回摘要，不返回凭据。
+
+无 Cookie：`400 VALIDATION_ERROR`；账号不存在：`404 ACCOUNT_NOT_FOUND`；同账号已有操作：`409 SESSION_BUSY`；操作期间凭据被替换：`409 SESSION_CHANGED`；写盘失败：`500 SESSION_SAVE_FAILED`。上游认证失败不会注销管理台会话。
+
 ### 10. iCloud 密码登录（获取 Cookie）
 
 ```http
@@ -382,7 +390,7 @@ curl -b cookies.txt "$BASE/api/inbox?account_id=acc_1&limit=10"
 
 **关键 Cookie：** `X-APPLE-WEBAUTH-TOKEN`（认证 token）、`X-APPLE-WEBAUTH-USER`（含 dsid）、`X-APPLE-WEBAUTH-HSA-TRUST`（设备信任）、`X-APPLE-DS-WEB-SESSION-TOKEN`（会话）
 
-**有效期：** 约 24 小时
+**有效期：** 由 Apple 决定。验证成功不代表固定续期；有无凭据轮换请看 `web_session.last_rotation`。
 
 ### App Password 认证（IMAP 优先读邮件）
 
@@ -410,6 +418,6 @@ curl -b cookies.txt "$BASE/api/inbox?account_id=acc_1&limit=10"
 ## 限制
 
 - **创建频率**：iCloud 限制别名创建频率，过快会返回 429（服务端自动重试最多 5 次）
-- **Cookie 有效期**：约 24 小时，需定期更新
+- **Cookie 有效期**：由 Apple 决定；保活只校验现有会话并保存上游更新，无法恢复被撤销的会话
 - **邮件读取**：依赖 IMAP 连接，超时默认 30 秒
 - **请求体上限**：1 MiB

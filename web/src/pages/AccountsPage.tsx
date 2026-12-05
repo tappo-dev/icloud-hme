@@ -52,6 +52,15 @@ function credText(acc: AccountSummary): string {
   return parts.length > 0 ? `已配置（${parts.join('·')}）` : '未配置'
 }
 
+function webStatus(acc: AccountSummary): string {
+  switch (acc.web_session?.state) {
+    case 'valid': return '验证有效'
+    case 'retry': return '暂时无法验证'
+    case 'reauth': return '需更新 Cookie 或重新登录'
+    default: return acc.has_cookies ? '尚未检查' : '未配置 Cookie'
+  }
+}
+
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<AccountSummary[]>([])
   const [loading, setLoading] = useState(true)
@@ -67,6 +76,7 @@ export default function AccountsPage() {
   const [proxyFor, setProxyFor] = useState<AccountSummary | null>(null)
   const [mailboxFor, setMailboxFor] = useState<AccountSummary | null>(null)
   const [deleteFor, setDeleteFor] = useState<AccountSummary | null>(null)
+  const [checking, setChecking] = useState<Set<string>>(() => new Set())
   const [deleting, setDeleting] = useState(false)
 
   const { show } = useToast()
@@ -109,6 +119,19 @@ export default function AccountsPage() {
     setRetryKey((k) => k + 1)
   }
 
+  async function checkSession(id: string) {
+    setChecking((old) => new Set(old).add(id))
+    try {
+      const updated = await request<AccountSummary>(`/api/accounts/${id}/session/check`, { method: 'POST' })
+      setAccounts((old) => old.map((a) => a.id === id ? updated : a))
+      show(`iCloud Web 会话：${webStatus(updated)}`)
+    } catch (err) {
+      show(err instanceof ApiError ? err.message : '会话检查失败')
+    } finally {
+      setChecking((old) => { const next = new Set(old); next.delete(id); return next })
+    }
+  }
+
   async function handleDelete() {
     if (!deleteFor) return
     setDeleting(true)
@@ -131,6 +154,7 @@ export default function AccountsPage() {
           <h2>账号管理</h2>
           <p>管理 iCloud 账号、Cookie 与登录凭据</p>
         </div>
+        <button disabled={loading || checking.size > 0} onClick={() => void load()}>刷新状态</button>
         <button
           className="primary"
           onClick={() => {
@@ -159,7 +183,7 @@ export default function AccountsPage() {
                 <th>状态</th>
                 <th>别名</th>
                 <th>凭据</th>
-                <th>最近验证</th>
+                <th>iCloud Web 会话</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -187,12 +211,20 @@ export default function AccountsPage() {
                     </span>
                   </td>
                   <td>{credText(acc)}</td>
-                  <td>{acc.last_validated ? acc.last_validated : '—'}</td>
+                  <td>
+                    {webStatus(acc)}
+                    {acc.web_session?.last_check && <span className="cell-secondary">最近检查：{acc.web_session.last_check}</span>}
+                    {(acc.web_session?.last_success || acc.last_validated) && <span className="cell-secondary">验证成功：{acc.web_session?.last_success || acc.last_validated}</span>}
+                    {acc.web_session?.last_rotation && <span className="cell-secondary">凭据更新：{acc.web_session.last_rotation}</span>}
+                  </td>
                   <td>
                     <div className="row-actions">
                       <button onClick={() => { setEditing(acc); setFormOpen(true) }}>
                         <IconEdit size={14} />
                         编辑
+                      </button>
+                      <button disabled={!acc.has_cookies || checking.has(acc.id)} onClick={() => void checkSession(acc.id)}>
+                        {checking.has(acc.id) ? '检查中…' : '立即检查'}
                       </button>
                       <button onClick={() => setCookieFor(acc)}>更新 Cookie</button>
                       <button onClick={() => setLoginFor(acc)}>
@@ -276,6 +308,7 @@ export default function AccountsPage() {
       )}
       {mailboxFor && (
         <MailboxDialog
+          key={mailboxFor.id}
           accountId={mailboxFor.id}
           current={mailboxFor.mailbox}
           open

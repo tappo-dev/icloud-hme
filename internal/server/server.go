@@ -102,6 +102,7 @@ func (s *Server) register() {
 			authed.POST("/accounts", csrfCheck(s.auth), s.addAccountHandler)
 			authed.PATCH("/accounts/:id", csrfCheck(s.auth), s.updateAccountHandler)
 			authed.PUT("/accounts/:id/proxy", csrfCheck(s.auth), s.updateProxyHandler)
+			authed.POST("/accounts/:id/session/check", csrfCheck(s.auth), s.checkSessionHandler)
 			authed.PUT("/accounts/:id/cookies", csrfCheck(s.auth), s.updateCookiesHandler)
 			authed.POST("/accounts/:id/password", csrfCheck(s.auth), s.setAppPasswordHandler)
 			authed.PUT("/accounts/:id/mailbox", csrfCheck(s.auth), s.setMailboxHandler)

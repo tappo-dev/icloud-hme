@@ -21,10 +21,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"icloud-hme/internal/account"
@@ -75,9 +81,31 @@ func main() {
 	// 密码只用于初始化认证,随后立即从进程环境清除
 	_ = os.Unsetenv("ICLOUD_HME_ADMIN_PASSWORD")
 
-	log.Printf("HTTP 服务就绪 addr=%s", *addr)
-	if err := srv.Run(*addr); err != nil {
-		log.Fatalf("服务启动失败: %v", err)
+	interval, err := parseKeepaliveInterval(os.Getenv("ICLOUD_HME_KEEPALIVE_INTERVAL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	workerDone := make(chan struct{})
+	go func() { defer close(workerDone); mgr.RunKeepalive(ctx, interval) }()
+	listener := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- listener.ListenAndServe() }()
+	log.Printf("HTTP 服务就绪 addr=%s iCloud保活间隔=%s (0=关闭)", *addr, interval)
+	select {
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := listener.Shutdown(shutdown); err != nil {
+			log.Printf("HTTP 服务关闭: %v", err)
+		}
+	case err = <-serveErr:
+		stop()
+	}
+	<-workerDone
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("HTTP 服务失败: %v", err)
 	}
 }
 
@@ -92,6 +120,18 @@ func parseSessionTTL(raw string) (time.Duration, error) {
 	}
 	if d < 15*time.Minute || d > 168*time.Hour {
 		return 0, err
+	}
+	return d, nil
+}
+
+// 0 disables only automatic checks, not business writeback or manual checks.
+func parseKeepaliveInterval(raw string) (time.Duration, error) {
+	if raw == "" {
+		return 6 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 || (d != 0 && d < time.Minute) {
+		return 0, fmt.Errorf("ICLOUD_HME_KEEPALIVE_INTERVAL 必须为 0 或至少 1m 的时长")
 	}
 	return d, nil
 }

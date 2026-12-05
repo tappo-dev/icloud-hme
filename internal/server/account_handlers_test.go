@@ -136,7 +136,7 @@ func TestAccountLoginResponseNoSecrets(t *testing.T) {
 		switch key {
 		case "id", "name", "real_email", "icloud_email", "host", "status", "alias_total",
 			"alias_active", "has_cookies", "has_app_password", "has_proxy",
-			"last_validated", "status_message", "created_at":
+			"last_validated", "status_message", "created_at", "web_session":
 		default:
 			t.Fatalf("登录响应包含意外字段 %q", key)
 		}
@@ -251,3 +251,27 @@ func TestAccountDeleteNotFound(t *testing.T) {
 }
 
 var _ = io.Discard
+
+func TestSessionCheckRequiresAdminAndCSRF(t *testing.T) {
+	s := newWithBackend(&fakeBackend{}, Config{AdminPassword: "admin-pass-2026-strong"})
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	session, csrf := login(t, ts, "admin-pass-2026-strong")
+	for _, tc := range []struct {
+		cookie, token string
+		want          int
+	}{{"", "", 401}, {session, "", 403}, {session, csrf, 200}} {
+		r := authedReq(t, ts, "POST", "/api/accounts/abc/session/check", "")
+		if tc.cookie != "" {
+			r.AddCookie(&http.Cookie{Name: "hme_session", Value: tc.cookie})
+		}
+		r.Header.Set("X-CSRF-Token", tc.token)
+		status, body, _ := do(t, r)
+		if status != tc.want {
+			t.Fatalf("want %d got %d", tc.want, status)
+		}
+		if status == 200 && (!strings.Contains(body, `"state":"valid"`) || strings.Contains(body, `"cookies":`)) {
+			t.Fatalf("unexpected summary: %s", body)
+		}
+	}
+}

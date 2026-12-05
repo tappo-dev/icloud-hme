@@ -6,9 +6,12 @@ package hme
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"sort"
 	"strings"
@@ -19,6 +22,8 @@ import (
 	"github.com/bogdanfinn/tls-client/profiles"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+
+	"icloud-hme/internal/websession"
 )
 
 const (
@@ -75,6 +80,7 @@ type Client struct {
 	serviceURL  string
 	dsid        string // 从 validate 响应提取
 	clientID    string // UUID,每次会话生成
+	mailURL     string
 	accountInfo *AccountInfo
 }
 
@@ -87,14 +93,18 @@ func NewClient(cookies map[string]string, host, proxy string, verbose bool) (*Cl
 	if host == "" {
 		host = "icloud.com"
 	}
-	jar := tls_client.NewCookieJar()
+
 	options := []tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(30),
 		tls_client.WithClientProfile(profiles.Chrome_146),
-		tls_client.WithCookieJar(jar),
 		tls_client.WithNotFollowRedirects(),
 	}
 
+	// The password login flow needs a jar until it exports the new session.
+	if cookies == nil {
+		options = append(options, tls_client.WithCookieJar(tls_client.NewCookieJar()))
+		cookies = make(map[string]string)
+	}
 	// 添加代理支持
 	if proxy != "" {
 		options = append(options, tls_client.WithProxyUrl(proxy))
@@ -114,37 +124,6 @@ func NewClient(cookies map[string]string, host, proxy string, verbose bool) (*Cl
 		clientID: uuid.New().String(),
 	}
 
-	// 把传入的 Cookie 灌入 jar,后续请求自动携带。
-	if len(cookies) > 0 {
-		// 设置 Cookie 到所有可能的域名
-		domains := []string{
-			"https://www.icloud.com",
-			"https://www.icloud.com.cn",
-			"https://setup.icloud.com",
-			"https://setup.icloud.com.cn",
-			"https://" + c.Host,
-		}
-
-		// 添加 serviceURL 的域名（如果已知）
-		if c.serviceURL != "" {
-			if u, err := url.Parse(c.serviceURL); err == nil {
-				domains = append(domains, u.Scheme+"://"+u.Host)
-			}
-		}
-
-		for _, domain := range domains {
-			u, _ := url.Parse(domain)
-			httpCookies := make([]*http.Cookie, 0, len(cookies))
-			for k, v := range cookies {
-				httpCookies = append(httpCookies, &http.Cookie{
-					Name:  k,
-					Value: v,
-					Path:  "/",
-				})
-			}
-			jar.SetCookies(u, httpCookies)
-		}
-	}
 	return c, nil
 }
 
@@ -231,12 +210,20 @@ func requestOrigin(rawURL string) string {
 
 // request 执行带重试的 HTTP 请求,返回响应体字符串。
 func (c *Client) request(method, rawURL string, body any, timeout time.Duration, maxAttempts int) (string, error) {
+	return c.requestContext(context.Background(), method, rawURL, body, timeout, maxAttempts)
+}
+func (c *Client) requestContext(ctx context.Context, method, rawURL string, body any, timeout time.Duration, maxAttempts int) (string, error) {
+	if !websession.TrustedEndpoint(rawURL) {
+		return "", fmt.Errorf("无效的 iCloud 服务地址")
+	}
 	if timeout == 0 {
 		timeout = RequestTimeout
 	}
 	if maxAttempts == 0 {
 		maxAttempts = MaxRetries
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	fullURL := c.buildURL(rawURL)
 
 	hostName := ""
@@ -261,7 +248,7 @@ func (c *Client) request(method, rawURL string, body any, timeout time.Duration,
 			reqBody = bytes.NewReader(buf)
 		}
 
-		req, err := http.NewRequest(method, fullURL, reqBody)
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
 		if err != nil {
 			return "", err
 		}
@@ -280,62 +267,35 @@ func (c *Client) request(method, rawURL string, body any, timeout time.Duration,
 		req.Header.Set("sec-ch-ua-platform", `"Windows"`)
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36")
 
-		// 手动添加 Cookie 头（确保跨域也能传递）
-		// 浏览器发送的 Cookie 值带双引号,iCloud 严格匹配
-		if len(c.Cookies) > 0 {
-			cookieParts := make([]string, 0, len(c.Cookies))
-			for k, v := range c.Cookies {
-				if strings.HasPrefix(v, `"`) {
-					cookieParts = append(cookieParts, k+"="+v)
-				} else {
-					cookieParts = append(cookieParts, k+`="`+v+`"`)
-				}
-			}
-			cookieHeader := strings.Join(cookieParts, "; ")
-			req.Header.Set("Cookie", cookieHeader)
-			if c.Verbose {
-				c.log(">>> URL: %s", fullURL)
-				c.log(">>> Cookie: %s", cookieHeader[:min(200, len(cookieHeader))])
-				for k, vv := range req.Header {
-					for _, v := range vv {
-						c.log(">>> %s: %s", k, v[:min(100, len(v))])
-					}
-				}
-			}
-		}
+		req.Header.Set("Cookie", websession.Header(c.Cookies))
 
 		resp, err := c.httpc.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("连接失败: %w", err)
 			if attempt < maxAttempts {
-				c.sleepRetry(attempt)
+				if err := c.sleepRetry(ctx, attempt); err != nil {
+					return "", err
+				}
 				continue
 			}
 			return "", lastErr
 		}
 
-		text, _ := io.ReadAll(resp.Body)
+		text, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
-
-		// 从 Set-Cookie 响应头更新 Cookie（模拟浏览器行为,iCloud 会刷新 token）
-		for _, sc := range resp.Cookies() {
-			if sc.Name != "" && sc.Value != "" {
-				c.Cookies[sc.Name] = sc.Value
-			}
+		if readErr != nil {
+			return "", readErr
 		}
-
+		websession.Apply(c.Cookies, resp, time.Now())
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			snippet := string(text)
-			if len(snippet) > 200 {
-				snippet = snippet[:200]
-			}
-			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
-			// 401/403 说明 Cookie 失效,不重试直接返回。
-			if resp.StatusCode == 401 || resp.StatusCode == 403 {
+			lastErr = websession.HTTPError(resp.StatusCode)
+			if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429 {
 				return "", lastErr
 			}
 			if attempt < maxAttempts {
-				c.sleepRetry(attempt)
+				if err := c.sleepRetry(ctx, attempt); err != nil {
+					return "", err
+				}
 				continue
 			}
 			return "", lastErr
@@ -349,12 +309,17 @@ func (c *Client) request(method, rawURL string, body any, timeout time.Duration,
 	return "", fmt.Errorf("未知错误")
 }
 
-func (c *Client) sleepRetry(attempt int) {
+func (c *Client) sleepRetry(ctx context.Context, attempt int) error {
 	idx := attempt - 1
 	if idx >= len(retryDelays) {
 		idx = len(retryDelays) - 1
 	}
-	time.Sleep(retryDelays[idx])
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(retryDelays[idx]):
+		return nil
+	}
 }
 
 // validationURLs 返回会话校验端点。
@@ -376,37 +341,68 @@ func (c *Client) validationURLs() []string {
 // 必须在调用 ListAliases / Generate / Reserve / Delete 之前完成。
 // 失败通常意味着 Cookie 过期或未订阅 iCloud+。
 func (c *Client) ValidateSession() error {
-	c.log("校验 iCloud 会话...")
-	c.log("使用的 Cookie 数量: %d", len(c.Cookies))
-	if len(c.Cookies) > 0 {
-		for k := range c.Cookies {
-			c.log("Cookie: %s", k)
-		}
-	}
-
-	var body string
-	var err error
-	validationURLs := c.validationURLs()
-	for i, validationURL := range validationURLs {
-		var candidate string
-		candidate, err = c.request("POST", validationURL, nil, 20*time.Second, MaxRetries)
-		if err == nil && !gjson.Valid(candidate) {
-			err = fmt.Errorf("invalid JSON response")
-		}
-		if err == nil && gjson.Get(candidate, "webservices.premiummailsettings.url").String() == "" {
-			err = fmt.Errorf("validate 响应缺少 Hide My Email 服务端点")
-		}
-		if err == nil {
-			body = candidate
-			break
-		}
-		if i < len(validationURLs)-1 {
-			c.log("区域 validate 失败，改用全球端点: %v", err)
-		}
-	}
-	if err != nil {
-		c.log("校验失败: %v", err)
+	if err := c.ValidateWebSession(context.Background()); err != nil {
 		return err
+	}
+	if !websession.TrustedEndpoint(c.serviceURL) {
+		return fmt.Errorf("validate 响应缺少有效的 Hide My Email 服务端点")
+	}
+	return nil
+}
+
+// ValidateWebSession checks identity, not iCloud+ entitlement. Never generates an alias or reads mail.
+func (c *Client) ValidateWebSession(ctx context.Context) error {
+	c.accountInfo = nil
+	c.dsid = ""
+	c.serviceURL = ""
+	c.mailURL = ""
+	var body string
+	var inconclusive error
+	// Probe each region with the original session. An error page or a regional
+	// rejection must not poison the credentials sent to the fallback endpoint.
+	original := maps.Clone(c.Cookies)
+	revoked := maps.Clone(original)
+	restore := func(src map[string]string) { clear(c.Cookies); maps.Copy(c.Cookies, src) }
+	for _, endpoint := range c.validationURLs() {
+		restore(original)
+		candidate, err := c.requestContext(ctx, "POST", endpoint, nil, 20*time.Second, 1)
+		if ctx.Err() != nil {
+			restore(original)
+			return ctx.Err()
+		}
+		if errors.Is(err, websession.HTTPError(429)) {
+			return err
+		}
+		if errors.Is(err, websession.HTTPError(401)) {
+			for k := range revoked {
+				if _, ok := c.Cookies[k]; !ok {
+					delete(revoked, k)
+				}
+			}
+			continue
+		}
+		if err != nil {
+			inconclusive = err
+			continue
+		}
+		if gjson.Valid(candidate) && gjson.Get(candidate, "hsaChallengeRequired").Bool() {
+			restore(original)
+			return websession.ErrExpired
+		}
+		if !gjson.Valid(candidate) || gjson.Get(candidate, "dsInfo.dsid").String() == "" {
+			inconclusive = fmt.Errorf("validate 响应缺少账号身份")
+			continue
+		}
+		body = candidate
+		break
+	}
+	if body == "" {
+		if inconclusive != nil {
+			restore(original)
+			return inconclusive
+		}
+		restore(revoked)
+		return websession.ErrExpired
 	}
 	data := gjson.Parse(body)
 	serviceURL := data.Get("webservices.premiummailsettings.url").String()
@@ -416,22 +412,10 @@ func (c *Client) ValidateSession() error {
 		c.serviceURL = strings.TrimSuffix(c.serviceURL, ":443")
 	}
 
-	// 获取 serviceURL 后，再次设置 Cookie 到该域名
-	if len(c.Cookies) > 0 {
-		u, _ := url.Parse(c.serviceURL)
-		httpCookies := make([]*http.Cookie, 0, len(c.Cookies))
-		for k, v := range c.Cookies {
-			httpCookies = append(httpCookies, &http.Cookie{
-				Name:  k,
-				Value: v,
-				Path:  "/",
-			})
-		}
-		c.httpc.GetCookies(u) // 触发 cookie jar 初始化
-		// 注意：需要手动设置 cookie，但 tls-client 的 CookieJar 不支持直接设置
-		// 我们需要在请求时手动添加 Cookie 头
+	c.mailURL = data.Get("webservices.mccgateway.url").String()
+	if c.mailURL != "" && !strings.Contains(c.mailURL, "://") {
+		c.mailURL = "https://" + c.mailURL
 	}
-
 	dsInfo := data.Get("dsInfo")
 	c.dsid = dsInfo.Get("dsid").String()
 	info := &AccountInfo{
@@ -454,11 +438,18 @@ func (c *Client) ValidateSession() error {
 	return nil
 }
 
+func (c *Client) MailURL() string { return c.mailURL }
+
+func (c *Client) Close() { c.httpc.CloseIdleConnections() }
+
 // AccountInfo 返回已校验的账号身份(校验前为 nil)。
 func (c *Client) AccountInfo() *AccountInfo { return c.accountInfo }
 
 func (c *Client) resolveService() error {
 	if c.serviceURL == "" {
+		if c.accountInfo != nil {
+			return fmt.Errorf("该会话未提供 Hide My Email 服务端点")
+		}
 		return c.ValidateSession()
 	}
 	return nil
@@ -555,16 +546,20 @@ func (c *Client) CreateAlias(label string, maxRetries int) (*CreateResult, error
 	if maxRetries <= 0 {
 		maxRetries = 5
 	}
-	var lastErr string
+	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
 			c.serviceURL = ""
+			c.accountInfo = nil
 			c.setupURL = ""
 			c.log("重试 %d/%d ...", attempt+1, maxRetries)
 		}
 		hme, err := c.Generate()
 		if err != nil {
-			lastErr = "generate 失败: " + err.Error()
+			if errors.Is(err, websession.ErrExpired) || errors.Is(err, websession.HTTPError(429)) || (c.accountInfo != nil && c.serviceURL == "") {
+				return nil, err
+			}
+			lastErr = fmt.Errorf("generate 失败: %w", err)
 			c.log("%s", lastErr)
 			if attempt < maxRetries-1 {
 				time.Sleep(time.Second)
@@ -574,7 +569,10 @@ func (c *Client) CreateAlias(label string, maxRetries int) (*CreateResult, error
 		}
 		email, err := c.Reserve(hme, label)
 		if err != nil {
-			lastErr = err.Error()
+			if errors.Is(err, websession.HTTPError(429)) {
+				return nil, err
+			}
+			lastErr = err
 			c.log("reserve 失败: %s", lastErr)
 			if attempt < maxRetries-1 {
 				time.Sleep(time.Second)
@@ -588,8 +586,8 @@ func (c *Client) CreateAlias(label string, maxRetries int) (*CreateResult, error
 			CreatedAt: time.Now().Format(time.RFC3339),
 		}, nil
 	}
-	if lastErr != "" {
-		return nil, fmt.Errorf("创建别名失败: %s", lastErr)
+	if lastErr != nil {
+		return nil, fmt.Errorf("创建别名失败: %w", lastErr)
 	}
 	return nil, fmt.Errorf("创建别名失败,已重试 %d 次", maxRetries)
 }

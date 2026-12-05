@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"icloud-hme/internal/account"
 	"icloud-hme/internal/hme"
 	"icloud-hme/internal/mail"
+	"icloud-hme/internal/websession"
 )
 
 // BackendError 是后端返回的稳定错误,携带 HTTP 状态码与稳定错误码。
@@ -43,6 +45,7 @@ type InboxResult struct {
 // Backend 是可替换的业务接口;handler 只依赖本接口,测试使用内存 fake。
 type Backend interface {
 	ListAccounts() []account.Summary
+	CheckWebSession(context.Context, string) (account.Summary, error)
 	AddAccount(account.AddAccountInput) (account.Summary, error)
 	UpdateAccount(string, account.UpdateAccountInput) (account.Summary, error)
 	UpdateProxy(string, string) (account.Summary, error)
@@ -69,6 +72,14 @@ type managerBackend struct {
 // ListAccounts 返回账号安全摘要列表。
 func (b *managerBackend) ListAccounts() []account.Summary {
 	return b.mgr.ListSummaries()
+}
+
+func (b *managerBackend) CheckWebSession(ctx context.Context, id string) (account.Summary, error) {
+	sum, err := b.mgr.CheckWebSession(ctx, id)
+	if err != nil {
+		return account.Summary{}, mapAccountErr(err)
+	}
+	return sum, nil
 }
 
 // AddAccount 添加账号。
@@ -157,20 +168,18 @@ func (b *managerBackend) LoginAccount(id, password, otpCode string) (account.Sum
 		otpProvider = func() (string, error) { return otp, nil }
 	}
 
-	client, err := b.mgr.HMEClientWithPassword(id, password, otpProvider)
+	sum, err := b.mgr.LoginAccount(id, password, otpProvider)
 	if err != nil {
 		return account.Summary{}, classifyLoginErr(err)
 	}
-	_ = client
-	sum, ok := b.mgr.GetAccount(id)
-	if !ok {
-		return account.Summary{}, &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
-	}
-	return sum.Summary(), nil
+	return sum, nil
 }
 
 // classifyLoginErr 把 iCloud 登录错误映射为稳定错误。
 func classifyLoginErr(err error) *BackendError {
+	if special := sessionErr(err); special != nil {
+		return special
+	}
 	msg := err.Error()
 	if strings.Contains(msg, "需要提供 OTP") {
 		return &BackendError{Status: http.StatusConflict, Code: "OTP_REQUIRED", Message: "需要提供 OTP 验证码"}
@@ -181,7 +190,7 @@ func classifyLoginErr(err error) *BackendError {
 	if strings.Contains(msg, "账号不存在") {
 		return &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
 	}
-	if isSessionError(msg) {
+	if errors.Is(err, websession.ErrExpired) {
 		return &BackendError{Status: http.StatusUnauthorized, Code: "UPSTREAM_UNAUTHORIZED", Message: "iCloud 会话失效,请更新 Cookie"}
 	}
 	return &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "iCloud 登录失败,请稍后重试"}
@@ -192,71 +201,29 @@ func (b *managerBackend) RemoveAccount(id string) bool {
 	return b.mgr.RemoveAccount(id)
 }
 
-// CreateAlias 创建 HME 别名。
-func (b *managerBackend) CreateAlias(accountID, label string) (*hme.CreateResult, error) {
-	client, err := b.mgr.HMEClient(accountID, false)
-	if err != nil {
-		return nil, mapAccountErr(err)
-	}
-	result, err := client.CreateAlias(label, 5)
-	_ = b.mgr.SaveCookies(accountID, client.Cookies)
-	if err != nil {
-		return nil, classifyUpstreamErr("创建邮箱失败", err)
-	}
-	return result, nil
+// Run business requests and commit their session updates even when a later operation fails.
+func (b *managerBackend) CreateAlias(id, label string) (result *hme.CreateResult, err error) {
+	err = b.mgr.WithHME(id, func(c *hme.Client) error { var e error; result, e = c.CreateAlias(label, 5); return e })
+	return result, businessErr("创建邮箱失败", err)
 }
-
-// ListAliases 列出账号的 HME 别名。
-func (b *managerBackend) ListAliases(accountID string) ([]hme.Alias, error) {
-	client, err := b.mgr.HMEClient(accountID, false)
-	if err != nil {
-		return nil, mapAccountErr(err)
-	}
-	aliases, err := client.ListAliases()
-	_ = b.mgr.SaveCookies(accountID, client.Cookies)
-	if err != nil {
-		return nil, classifyUpstreamErr("获取别名列表失败", err)
-	}
-	return aliases, nil
+func (b *managerBackend) ListAliases(id string) (result []hme.Alias, err error) {
+	err = b.mgr.WithHME(id, func(c *hme.Client) error { var e error; result, e = c.ListAliases(); return e })
+	return result, businessErr("获取别名列表失败", err)
 }
-
-// SetAliasActive 停用或激活别名。
-func (b *managerBackend) SetAliasActive(accountID, anonymousID string, active bool) (bool, error) {
-	client, err := b.mgr.HMEClient(accountID, false)
-	if err != nil {
-		return false, mapAccountErr(err)
-	}
-	var success bool
-	if active {
-		success, err = client.ReactivateHME(anonymousID)
-	} else {
-		success, err = client.DeactivateHME(anonymousID)
-	}
-	_ = b.mgr.SaveCookies(accountID, client.Cookies)
-	if err != nil {
-		msg := "操作失败"
-		if !active {
-			msg = "停用失败"
+func (b *managerBackend) SetAliasActive(id, alias string, active bool) (success bool, err error) {
+	err = b.mgr.WithHME(id, func(c *hme.Client) error {
+		var e error
+		if active {
+			success, e = c.ReactivateHME(alias)
 		} else {
-			msg = "激活失败"
+			success, e = c.DeactivateHME(alias)
 		}
-		return false, classifyUpstreamErr(msg, err)
-	}
-	return success, nil
+		return e
+	})
+	return success, businessErr("更新别名状态失败", err)
 }
-
-// DeleteAlias 删除别名。
-func (b *managerBackend) DeleteAlias(accountID, anonymousID string) error {
-	client, err := b.mgr.HMEClient(accountID, false)
-	if err != nil {
-		return mapAccountErr(err)
-	}
-	err = client.Delete(anonymousID)
-	_ = b.mgr.SaveCookies(accountID, client.Cookies)
-	if err != nil {
-		return classifyUpstreamErr("删除失败", err)
-	}
-	return nil
+func (b *managerBackend) DeleteAlias(id, alias string) error {
+	return businessErr("删除失败", b.mgr.WithHME(id, func(c *hme.Client) error { return c.Delete(alias) }))
 }
 
 // ListInbox 读取收件箱摘要:IMAP (App Password) 优先,Web API (Cookie) 回退。
@@ -284,23 +251,20 @@ func (b *managerBackend) ListInbox(q InboxQuery) (InboxResult, error) {
 	// IMAP 失败,继续尝试 Web API
 
 	// 回退到 Web API (Cookie 认证,无需 App Password)
-	wmc, err := b.mgr.WebMailClient(q.AccountID)
-	if err != nil {
-		return InboxResult{}, &BackendError{Status: http.StatusBadRequest, Code: "VALIDATION_ERROR", Message: "无可用邮件客户端: 需要 App Password 或 Cookie"}
-	}
-
-	if q.Alias != "" {
-		messages, err := wmc.FindByAlias(q.Alias, q.Limit)
-		if err != nil {
-			return InboxResult{}, &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "读取邮件失败"}
+	var messages []mail.Message
+	err := b.mgr.WithWebMail(q.AccountID, func(c *mail.WebClient) error {
+		var e error
+		if q.Alias != "" {
+			messages, e = c.FindByAlias(q.Alias, q.Limit)
+		} else {
+			messages, e = c.ListInbox(q.Limit)
 		}
-		return InboxResult{AccountID: q.AccountID, Alias: q.Alias, Count: len(messages), Messages: messages, Method: "web_api"}, nil
-	}
-	messages, err := wmc.ListInbox(q.Limit)
+		return e
+	})
 	if err != nil {
-		return InboxResult{}, &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "读取邮件失败"}
+		return InboxResult{}, businessErr("读取邮件失败", err)
 	}
-	return InboxResult{AccountID: q.AccountID, Count: len(messages), Messages: messages, Method: "web_api"}, nil
+	return InboxResult{AccountID: q.AccountID, Alias: q.Alias, Count: len(messages), Messages: messages, Method: "web_api"}, nil
 }
 
 func (b *managerBackend) GetMessage(accountID string, uid uint32) (*mail.FullMessage, error) {
@@ -344,6 +308,9 @@ func (b *managerBackend) Reload() error {
 
 // mapAccountErr 把账号管理器错误映射为稳定错误。
 func mapAccountErr(err error) *BackendError {
+	if special := sessionErr(err); special != nil {
+		return special
+	}
 	msg := err.Error()
 	if strings.Contains(msg, "账号不存在") {
 		return &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
@@ -354,24 +321,33 @@ func mapAccountErr(err error) *BackendError {
 	return &BackendError{Status: http.StatusBadRequest, Code: "VALIDATION_ERROR", Message: msg}
 }
 
-// classifyUpstreamErr 把上游 (iCloud) 错误映射为稳定错误,不拼接上游响应体。
-func classifyUpstreamErr(fixedMsg string, err error) *BackendError {
+func sessionErr(err error) *BackendError {
+	switch {
+	case errors.Is(err, account.ErrSessionBusy):
+		return &BackendError{409, "SESSION_BUSY", account.ErrSessionBusy.Error()}
+	case errors.Is(err, account.ErrSessionChanged):
+		return &BackendError{409, "SESSION_CHANGED", account.ErrSessionChanged.Error()}
+	case errors.Is(err, account.ErrSessionSave):
+		return &BackendError{500, "SESSION_SAVE_FAILED", account.ErrSessionSave.Error()}
+	case errors.Is(err, account.ErrInvalidReplacement):
+		return &BackendError{400, "VALIDATION_ERROR", account.ErrInvalidReplacement.Error()}
+	}
+	return nil
+}
+func businessErr(msg string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if isSessionError(err.Error()) {
-		return &BackendError{Status: http.StatusUnauthorized, Code: "UPSTREAM_UNAUTHORIZED", Message: "iCloud 会话失效,请更新 Cookie"}
+	if be := sessionErr(err); be != nil {
+		return be
 	}
-	return &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: fixedMsg}
-}
-
-// isSessionError 判断错误是否由会话失效引起。
-func isSessionError(msg string) bool {
-	m := strings.ToLower(msg)
-	return strings.Contains(m, "401") || strings.Contains(m, "403") ||
-		strings.Contains(m, "session") || strings.Contains(m, "cookie") ||
-		strings.Contains(m, "unauthorized") || strings.Contains(m, "认证") ||
-		strings.Contains(m, "会话校验失败")
+	if errors.Is(err, account.ErrAccountMissing) || errors.Is(err, account.ErrNoCookies) {
+		return mapAccountErr(err)
+	}
+	if errors.Is(err, websession.ErrExpired) {
+		return &BackendError{401, "UPSTREAM_UNAUTHORIZED", "iCloud 会话失效，请更新 Cookie 或重新登录"}
+	}
+	return &BackendError{502, "UPSTREAM_FAILURE", msg}
 }
 
 // asBackendError 提取 BackendError,非 BackendError 统一为 INTERNAL_ERROR。

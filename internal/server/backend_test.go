@@ -37,13 +37,15 @@ type fakeBackend struct {
 	removedID    string
 	removedOK    bool
 
-	aliasActID     string
-	aliasActActive bool
-	aliasActErr    error
-	aliasDeleteID  string
-	aliasDeleteErr error
-	listInboxQuery InboxQuery
-	reloadCount    int
+	aliasActID                       string
+	aliasActActive                   bool
+	aliasActErr                      error
+	labelAccount, labelID, labelText string
+	labelErr                         error
+	aliasDeleteID                    string
+	aliasDeleteErr                   error
+	listInboxQuery                   InboxQuery
+	reloadCount                      int
 }
 
 func (f *fakeBackend) ListAccounts() []account.Summary { return f.accounts }
@@ -133,6 +135,11 @@ func (f *fakeBackend) ListAliases(accountID string) ([]hme.Alias, error) {
 func (f *fakeBackend) SetAliasActive(accountID, anonymousID string, active bool) (bool, error) {
 	f.aliasActID, f.aliasActActive = anonymousID, active
 	return true, f.aliasActErr
+}
+
+func (f *fakeBackend) UpdateAliasLabel(accountID, id, label string) error {
+	f.labelAccount, f.labelID, f.labelText = accountID, id, label
+	return f.labelErr
 }
 
 func (f *fakeBackend) DeleteAlias(accountID, anonymousID string) error {
@@ -225,4 +232,42 @@ func do(t *testing.T, req *http.Request) (int, string, []*http.Cookie) {
 		t.Fatal(err)
 	}
 	return resp.StatusCode, string(raw), resp.Cookies()
+}
+
+func TestUpdateAliasLabel(t *testing.T) {
+	f := &fakeBackend{}
+	_, ts := newTestServer(f)
+	defer ts.Close()
+	cookie, csrf := login(t, ts, "admin-pass-2026-strong")
+	call := func(data, token string, withCookie bool) int {
+		req := authedReq(t, ts, "PATCH", "/api/aliases/abc/label", data)
+		if withCookie {
+			req.AddCookie(&http.Cookie{Name: "hme_session", Value: cookie})
+		}
+		req.Header.Set("X-CSRF-Token", token)
+		code, _, _ := do(t, req)
+		return code
+	}
+	body := `{"account_id":"acc","label":" 购物 "}`
+	if got := call(body, "", false); got != 401 {
+		t.Fatalf("auth: %d", got)
+	}
+	if got := call(body, "", true); got != 403 {
+		t.Fatalf("csrf: %d", got)
+	}
+	for _, s := range []string{`{}`, `{"account_id":"acc","label":"  "}`, `{"account_id":"acc","label":"` + strings.Repeat("中", 201) + `"}`} {
+		if code := call(s, csrf, true); code != 400 {
+			t.Fatalf("input: %d", code)
+		}
+	}
+	if f.labelID != "" {
+		t.Fatal("unexpected mutation")
+	}
+	if got := call(body, csrf, true); got != 200 || f.labelID != "abc" || f.labelAccount != "acc" || f.labelText != "购物" {
+		t.Fatalf("update: %d, %#v", got, f)
+	}
+	f.labelErr = &BackendError{Status: 502, Code: "UPSTREAM_FAILURE", Message: "修改标签失败"}
+	if got := call(body, csrf, true); got != 502 {
+		t.Fatalf("upstream: %d", got)
+	}
 }

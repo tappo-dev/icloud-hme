@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { request, ApiError } from '../api/client'
 import type { AccountSummary, Alias } from '../api/types'
 import AsyncState from '../components/AsyncState'
-import CreateAliasDialog from '../components/CreateAliasDialog'
+import AliasLabelDialog from '../components/AliasLabelDialog'
 import ConfirmDialog from '../components/ConfirmDialog'
 import { useToast } from '../components/ToastProvider'
 import { copyText } from '../utils/clipboard'
@@ -67,7 +67,7 @@ export default function AliasesPage() {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all')
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
-  const [createOpen, setCreateOpen] = useState(false)
+  const [labelEditor, setLabelEditor] = useState<{ account: string; alias?: Alias } | null>(null)
   const [confirm, setConfirm] = useState<{
     type: 'deactivate' | 'reactivate' | 'delete'
     alias: Alias
@@ -204,7 +204,7 @@ export default function AliasesPage() {
   }
 
   function handleCreated(email: string) {
-    setCreateOpen(false)
+    setLabelEditor(null)
     showCopyable(email)
     setRetryKey((k) => k + 1)
   }
@@ -236,6 +236,8 @@ export default function AliasesPage() {
             id="alias-account"
             value={accountId}
             onChange={(e) => {
+              setLabelEditor(null)
+              setAliases([])
               setAccountId(e.target.value)
               setSearchParams({ account_id: e.target.value }, { replace: true })
             }}
@@ -247,7 +249,7 @@ export default function AliasesPage() {
               </option>
             ))}
           </select>
-          <button className="primary" onClick={() => setCreateOpen(true)} disabled={!accountId}>
+          <button className="primary" onClick={() => setLabelEditor({ account: accountId })} disabled={!accountId}>
             <IconPlus size={16} />
             创建别名
           </button>
@@ -349,6 +351,7 @@ export default function AliasesPage() {
                   <td>{formatDate(alias.createdAt)}</td>
                   <td>
                     <div className="row-actions">
+                      <button disabled={busy || !alias.anonymousId || loading} onClick={() => setLabelEditor({ account: accountId, alias })}>修改标签</button>
                       {alias.active ? (
                         <button
                           disabled={busy}
@@ -388,12 +391,15 @@ export default function AliasesPage() {
         </div>
       </AsyncState>
 
-      <CreateAliasDialog
-        accountId={accountId}
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        onCreated={handleCreated}
-      />
+      {labelEditor && labelEditor.account === accountId && (
+        <AliasLabelDialog
+          accountId={labelEditor.account}
+          alias={labelEditor.alias}
+          onClose={() => setLabelEditor(null)}
+          onCreated={handleCreated}
+          onRenamed={() => { setLabelEditor(null); show('标签已更新'); setRetryKey((k) => k + 1) }}
+        />
+      )}
 
       {confirm && (
         <ConfirmDialog

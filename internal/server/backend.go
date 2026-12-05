@@ -58,6 +58,7 @@ type Backend interface {
 	CreateAlias(string, string) (*hme.CreateResult, error)
 	ListAliases(string) ([]hme.Alias, error)
 	SetAliasActive(string, string, bool) (bool, error)
+	UpdateAliasLabel(string, string, string) error
 	DeleteAlias(string, string) error
 	ListInbox(InboxQuery) (InboxResult, error)
 	GetMessage(string, uint32) (*mail.FullMessage, error)
@@ -241,6 +242,10 @@ func (b *managerBackend) SetAliasActive(id, alias string, active bool) (success 
 	})
 	return success, businessErr("更新别名状态失败", err)
 }
+func (b *managerBackend) UpdateAliasLabel(id, alias, label string) error {
+	return businessErr("修改标签失败", b.mgr.WithHME(id, func(c *hme.Client) error { return c.UpdateLabel(alias, label) }))
+}
+
 func (b *managerBackend) DeleteAlias(id, alias string) error {
 	return businessErr("删除失败", b.mgr.MutateAliases(id, func(c *hme.Client) error { return c.Delete(alias) }))
 }

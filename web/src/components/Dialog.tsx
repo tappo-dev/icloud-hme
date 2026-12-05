@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useRef, type ReactNode } from 'react'
 
 interface DialogProps {
   title: string
@@ -10,11 +10,11 @@ interface DialogProps {
 /** 可访问 Dialog:Escape 关闭、焦点圈定、关闭后回到触发按钮 */
 export default function Dialog({ title, open, onClose, children }: DialogProps) {
   const ref = useRef<HTMLDivElement>(null)
-  const lastFocused = useRef<Element | null>(null)
+  const closeFromKey = useEffectEvent(onClose)
 
   useEffect(() => {
     if (!open) return
-    lastFocused.current = document.activeElement
+    const trigger = document.activeElement
     const node = ref.current
     if (!node) return
     const focusables = () =>
@@ -26,8 +26,9 @@ export default function Dialog({ title, open, onClose, children }: DialogProps) 
     focusables()[0]?.focus()
 
     const handleKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
-        onClose()
+        closeFromKey()
         return
       }
       if (e.key !== 'Tab') return
@@ -46,23 +47,17 @@ export default function Dialog({ title, open, onClose, children }: DialogProps) 
     document.addEventListener('keydown', handleKey)
     return () => {
       document.removeEventListener('keydown', handleKey)
-      if (lastFocused.current instanceof HTMLElement) {
-        lastFocused.current.focus()
+      if (trigger instanceof HTMLElement && trigger.isConnected) {
+        trigger.focus()
       }
     }
-  }, [open, onClose])
+  }, [open])
 
   if (!open) return null
 
   return (
-    <button
-      type="button"
-      className="dialog-backdrop"
-      aria-label="关闭对话框"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-    >
+    <div className="dialog-backdrop">
+      <button type="button" className="dialog-scrim" aria-label="关闭对话框" tabIndex={-1} onClick={onClose} />
       <div
         ref={ref}
         className="dialog"
@@ -73,6 +68,6 @@ export default function Dialog({ title, open, onClose, children }: DialogProps) 
         <h3>{title}</h3>
         {children}
       </div>
-    </button>
+    </div>
   )
 }

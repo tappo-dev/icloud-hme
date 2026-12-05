@@ -1,22 +1,25 @@
 import { useState } from 'react'
 import Dialog from './Dialog'
+import type { Alias } from '../api/types'
 import { request, ApiError } from '../api/client'
 
-interface CreateAliasDialogProps {
+interface AliasLabelDialogProps {
   accountId: string
-  open: boolean
+  alias?: Alias
+  onRenamed: () => void
   onClose: () => void
   onCreated: (email: string) => void
 }
 
-/** 创建别名对话框 */
-export default function CreateAliasDialog({
+/** 用 Apple 的标签字段创建或更新，不修改已有地址。 */
+export default function AliasLabelDialog({
   accountId,
-  open,
+  alias,
+  onRenamed,
   onClose,
   onCreated,
-}: CreateAliasDialogProps) {
-  const [label, setLabel] = useState('')
+}: AliasLabelDialogProps) {
+  const [label, setLabel] = useState(alias?.label ?? '')
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -29,6 +32,13 @@ export default function CreateAliasDialog({
     setSubmitting(true)
     setError('')
     try {
+      if (alias) {
+        await request(`/api/aliases/${encodeURIComponent(alias.anonymousId)}/label`, {
+          method: 'PATCH', body: JSON.stringify({ account_id: accountId, label: label.trim() }),
+        })
+        onRenamed()
+        return
+      }
       const data = await request<{ email: string }>('/api/create', {
         method: 'POST',
         body: JSON.stringify({ account_id: accountId, label: label.trim() }),
@@ -44,34 +54,31 @@ export default function CreateAliasDialog({
 
   return (
     <Dialog
-      title="创建别名"
-      open={open}
-      onClose={() => {
-        setLabel('')
-        setError('')
-        onClose()
-      }}
+      title={alias ? '修改别名标签' : '创建别名'}
+      open
+      onClose={() => { if (!submitting) onClose() }}
     >
       {error && (
         <div className="alert-error" role="alert">
           {error}
         </div>
       )}
+      {alias && <p>{alias.email}</p>}
       <div className="form-field">
         <label htmlFor="alias-label">标签</label>
         <input
           id="alias-label"
           value={label}
-          onChange={(e) => setLabel(e.target.value.slice(0, 200))}
+          onChange={(e) => setLabel(e.target.value)}
           maxLength={200}
           placeholder="例如：购物、订阅"
         />
-        <p className="hint">标签最长 200 字符；创建后会自动生成新的隐私邮箱。</p>
+        <p className="hint">{alias ? '只修改标签，邮箱地址和转发设置不变。' : '标签最长 200 字符；创建后会自动生成新的隐私邮箱。'}</p>
       </div>
       <div className="form-actions">
-        <button onClick={onClose}>取消</button>
-        <button className="primary" onClick={() => void handleSubmit()} disabled={submitting}>
-          {submitting ? '创建中…' : '创建'}
+        <button disabled={submitting} onClick={onClose}>取消</button>
+        <button className="primary" onClick={() => void handleSubmit()} disabled={submitting || (!!alias && label.trim() === alias.label)}>
+          {alias ? (submitting ? '保存中…' : '保存') : (submitting ? '创建中…' : '创建')}
         </button>
       </div>
     </Dialog>

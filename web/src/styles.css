@@ -653,7 +653,19 @@ td .cell-secondary {
   animation: fade-in var(--dur-fast) var(--ease-out);
 }
 
+.dialog-backdrop > .dialog-scrim {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: default;
+}
+
 .dialog {
+  position: relative;
   background: var(--color-bg-raised);
   border-radius: var(--radius-xl);
   padding: var(--space-5);

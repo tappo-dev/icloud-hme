@@ -122,6 +122,7 @@ func (s *Server) register() {
 			authed.GET("/aliases", s.listAliasesHandler)
 			authed.POST("/aliases/:id/deactivate", csrfCheck(s.auth), s.deactivateAliasHandler)
 			authed.POST("/aliases/:id/reactivate", csrfCheck(s.auth), s.reactivateAliasHandler)
+			authed.PATCH("/aliases/:id/label", csrfCheck(s.auth), s.updateAliasLabelHandler)
 			authed.DELETE("/aliases/:id", csrfCheck(s.auth), s.deleteAliasHandler)
 
 			// ===== 系统 =====
@@ -309,6 +310,28 @@ func validateAliasAction(c *gin.Context) (accountID, anonymousID string, valid b
 		return "", "", false
 	}
 	return req.AccountID, anonymousID, true
+}
+
+func (s *Server) updateAliasLabelHandler(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		AccountID string `json:"account_id"`
+		Label     string `json:"label"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(id) == "" || len(id) > 256 {
+		failCode(c, http.StatusBadRequest, "VALIDATION_ERROR", "账号或别名 ID 无效")
+		return
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" || len([]rune(label)) > 200 {
+		failCode(c, http.StatusBadRequest, "VALIDATION_ERROR", "标签须为 1–200 个字符")
+		return
+	}
+	if err := s.be.UpdateAliasLabel(req.AccountID, id, label); err != nil {
+		backendFail(c, err)
+		return
+	}
+	ok(c, gin.H{"anonymous_id": id, "label": label})
 }
 
 func (s *Server) deactivateAliasHandler(c *gin.Context) {

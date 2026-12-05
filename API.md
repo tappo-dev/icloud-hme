@@ -328,6 +328,16 @@ GET /api/aliases?account_id=acc_1
 }
 ```
 
+### 修改已有别名标签
+
+`PATCH /api/aliases/:id/label`。`:id` 为该账号下的 `anonymousId`。需要管理员会话及 `X-CSRF-Token`。
+
+```json
+{"account_id":"acc_xxx","label":"购物"}
+```
+
+去除首尾空白后标签长度为 1–200 个字符。仅向 iCloud 更新标签，不更改邮箱地址、备注或转发状态。上游确认后返回 `data: {"anonymous_id":"…","label":"购物"}`；管理台会重新读取别名列表。上游未确认不会报告成功。
+
 ### 15. 停用/激活/删除别名
 
 ```http

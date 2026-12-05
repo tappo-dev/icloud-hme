@@ -595,6 +595,21 @@ func (c *Client) CreateAlias(label string, maxRetries int) (*CreateResult, error
 	return nil, fmt.Errorf("创建别名失败,已重试 %d 次", maxRetries)
 }
 
+// UpdateLabel updates only the metadata of an existing address. Do not send an empty note.
+func (c *Client) UpdateLabel(anonymousID, label string) error {
+	if err := c.resolveService(); err != nil {
+		return err
+	}
+	body, err := c.request("POST", c.serviceURL+"/v1/hme/updateMetaData", map[string]string{"anonymousId": anonymousID, "label": label}, 0, 2)
+	if err != nil {
+		return err
+	}
+	if !gjson.Valid(body) || gjson.Get(body, "success").Type != gjson.True {
+		return fmt.Errorf("iCloud 未确认标签更新")
+	}
+	return nil
+}
+
 // DeactivateHME 停用别名(可恢复)。
 func (c *Client) DeactivateHME(anonymousID string) (bool, error) {
 	if err := c.resolveService(); err != nil {

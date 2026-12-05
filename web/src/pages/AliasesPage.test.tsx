@@ -240,6 +240,39 @@ describe('AliasesPage', () => {
     expect(await screen.findByText('gamma@icloud.com')).toBeInTheDocument()
   })
 
+  it('修改标签：拒绝时保留草稿，成功后从列表读回，地址和状态不变', async () => {
+    let label = 'Alpha', reject = true
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: accounts })),
+      http.get('/api/aliases', () => HttpResponse.json({ success: true, data: { aliases: [{ ...aliases[0], label }] } })),
+      http.patch('/api/aliases/:id/label', async ({ request, params }) => {
+        expect(params.id).toBe('anon_alpha')
+        expect(request.headers.get('X-CSRF-Token')).toBe('csrf-test')
+        expect(await request.json()).toEqual({ account_id: 'acc_1', label: '购物' })
+        if (reject) return HttpResponse.json({ success: false, message: '修改标签失败' }, { status: 502 })
+        label = '购物'
+        return HttpResponse.json({ success: true, data: { anonymous_id: params.id, label } })
+      }),
+    )
+    renderPage()
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '修改标签' }))
+    const input = screen.getByLabelText('标签')
+    expect(input).toHaveValue('Alpha')
+    await user.clear(input)
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('请输入标签')
+    await user.type(input, '购物')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByText('修改标签失败')).toBeInTheDocument()
+    expect(input).toHaveValue('购物')
+    reject = false
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    const row = (await screen.findByText('购物')).closest('tr')!
+    expect(row).toHaveTextContent('alpha@icloud.com')
+    expect(row).toHaveTextContent('已启用')
+  })
+
   it('停用别名:显示目标邮箱并二次确认', async () => {
     server.use(
       http.get('/api/accounts', () => HttpResponse.json({ success: true, data: accounts })),

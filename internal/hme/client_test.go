@@ -1,7 +1,12 @@
 package hme
 
 import (
+	"encoding/json"
+	http "github.com/bogdanfinn/fhttp"
+	tlsclient "github.com/bogdanfinn/tls-client"
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -68,5 +73,39 @@ func TestParseAliasListDistinguishesEmptyFromFailure(t *testing.T) {
 	rows, err := parseAliasList(`{"result":{"hmeEmails":[{"hme":"one@example.test","isActive":false},{"hme":"two@example.test","isActive":true}]}}`)
 	if err != nil || len(rows) != 2 || !rows[0].Active || rows[1].Active {
 		t.Fatalf("mixed list: %v %v", rows, err)
+	}
+}
+
+// Stub the transport, not production's allowlist. No network, cookies or real aliases.
+type labelTransport struct {
+	tlsclient.HttpClient
+	do func(*http.Request) (*http.Response, error)
+}
+
+func (tr labelTransport) Do(r *http.Request) (*http.Response, error) { return tr.do(r) }
+
+func TestUpdateLabelMetadataOnly(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		ok    bool
+	}{{`{"success":true,"result":{"anonymousId":"id"}}`, true}, {`{"success":false}`, false}, {`{}`, false}, {`bad response`, false}} {
+		t.Run(tc.reply, func(t *testing.T) {
+			calls := 0
+			c := &Client{Host: "icloud.com", serviceURL: "https://p01-maildomainws.icloud.com", Cookies: map[string]string{}}
+			c.httpc = labelTransport{do: func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != "POST" || r.URL.Path != "/v1/hme/updateMetaData" {
+					t.Errorf("wrong endpoint: %s %s", r.Method, r.URL.Path)
+				}
+				var got map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil || !reflect.DeepEqual(got, map[string]string{"anonymousId": "id", "label": "购物"}) {
+					t.Errorf("unexpected metadata: %v", got)
+				}
+				return &http.Response{StatusCode: 200, Request: r, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.reply))}, nil
+			}}
+			if err := c.UpdateLabel("id", "购物"); (err == nil) != tc.ok || calls != 1 {
+				t.Fatalf("UpdateLabel: calls=%d err=%v", calls, err)
+			}
+		})
 	}
 }

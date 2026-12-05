@@ -465,7 +465,10 @@ func (c *Client) ListAliases() ([]Alias, error) {
 	if err != nil {
 		return nil, err
 	}
-	aliases := parseAliasList(body)
+	aliases, err := parseAliasList(body)
+	if err != nil {
+		return nil, err
+	}
 	c.log("共 %d 个别名", len(aliases))
 	return aliases, nil
 }
@@ -650,21 +653,24 @@ func (c *Client) Delete(anonymousID string) error {
 
 // parseAliasList 解析 iCloud 返回的别名列表 JSON。
 // 容错:优先取 result.hmeEmails,找不到则递归查找第一个对象数组。
-func parseAliasList(body string) []Alias {
+func parseAliasList(body string) ([]Alias, error) {
 	if !gjson.Valid(body) {
-		return []Alias{}
+		return nil, fmt.Errorf("无效的别名列表响应")
 	}
 	root := gjson.Parse(body)
 
+	if success := root.Get("success"); success.Exists() && !success.Bool() {
+		return nil, fmt.Errorf("上游未返回别名列表")
+	}
 	arr := root.Get("result.hmeEmails")
 	if !arr.IsArray() {
 		arr = findFirstDictArray(root)
 	}
 	if !arr.IsArray() {
-		return []Alias{}
+		return nil, fmt.Errorf("无效的别名列表响应")
 	}
 
-	var aliases []Alias
+	aliases := make([]Alias, 0)
 	arr.ForEach(func(_, item gjson.Result) bool {
 		if !item.IsObject() {
 			return true
@@ -698,6 +704,9 @@ func parseAliasList(body string) []Alias {
 		return true
 	})
 
+	if len(aliases) != len(arr.Array()) {
+		return nil, fmt.Errorf("别名列表包含无法识别的条目")
+	}
 	// 活跃的排前面,再按邮箱字母序。
 	sort.SliceStable(aliases, func(i, j int) bool {
 		if aliases[i].Active != aliases[j].Active {
@@ -705,7 +714,7 @@ func parseAliasList(body string) []Alias {
 		}
 		return aliases[i].Email < aliases[j].Email
 	})
-	return aliases
+	return aliases, nil
 }
 
 // findFirstDictArray 递归查找第一个「对象数组」。

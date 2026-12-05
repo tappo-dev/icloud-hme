@@ -18,6 +18,7 @@ export interface AccountSummary {
   icloud_email: string
   host: string
   status: 'active' | 'pending' | 'error' | string
+  aliases_synced_at?: string
   alias_total: number
   alias_active: number
   has_cookies: boolean

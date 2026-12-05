@@ -842,6 +842,11 @@ td .cell-secondary {
 }
 
 /* 数据行强调 */
+.alias-counts .cell-strong {
+  display: block;
+  white-space: nowrap;
+}
+
 .cell-strong {
   font-weight: 600;
 }

@@ -129,6 +129,15 @@ describe('InboxPage', () => {
     expect(screen.getByLabelText(/别名/)).toHaveValue('alpha@icloud.com')
   })
 
+  it('外部收件箱回退时，即使列表为空也提示本次读取的是主邮箱', async () => {
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: [{ ...accounts[0], mailbox: { provider: 'qq', email: 'external@example.test', imap_host: 'imap.example.test', imap_port: 993 } }] })),
+      http.get('/api/inbox', () => HttpResponse.json({ success: true, data: { ...inboxResult, method: 'web_api', count: 0, messages: [] } })),
+    )
+    renderPage()
+    expect(await screen.findByText(/优先读取外部邮箱：external@example.test。.*本次列表已回退到 iCloud 主邮箱/)).toBeVisible()
+  })
+
   it('展示 method=imap 或 web_api', async () => {
     server.use(
       http.get('/api/accounts', () => HttpResponse.json({ success: true, data: accounts })),

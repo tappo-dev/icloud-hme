@@ -96,6 +96,16 @@ func (f *fakeBackend) SetMailbox(id string, config account.MailboxConfig) (accou
 	return f.accounts[0], nil
 }
 
+func (f *fakeBackend) ClearMailbox(id string) (account.Summary, error) {
+	for i := range f.accounts {
+		if f.accounts[i].ID == id {
+			f.accounts[i].Mailbox = nil
+			return f.accounts[i], nil
+		}
+	}
+	return account.Summary{}, mailboxError(account.ErrAccountMissing)
+}
+
 func (f *fakeBackend) LoginAccount(id, password, otp string) (account.Summary, error) {
 	f.loginID = id
 	if f.loginErr != nil {

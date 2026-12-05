@@ -47,7 +47,7 @@ function credText(acc: AccountSummary): string {
   const parts: string[] = []
   if (acc.has_cookies) parts.push('Cookie')
   if (acc.has_app_password) parts.push('App密码')
-  if (acc.mailbox) parts.push(`收件箱:${acc.mailbox.email}`)
+  if (acc.mailbox) parts.push('外部 IMAP')
   if (acc.has_proxy) parts.push('代理')
   return parts.length > 0 ? `已配置（${parts.join('·')}）` : '未配置'
 }
@@ -75,7 +75,10 @@ export default function AccountsPage() {
   const [appPwdFor, setAppPwdFor] = useState<AccountSummary | null>(null)
   const [proxyFor, setProxyFor] = useState<AccountSummary | null>(null)
   const [mailboxFor, setMailboxFor] = useState<AccountSummary | null>(null)
+  const [detachFor, setDetachFor] = useState<AccountSummary | null>(null)
+  const [detaching, setDetaching] = useState(false)
   const [deleteFor, setDeleteFor] = useState<AccountSummary | null>(null)
+  const [syncingAliases, setSyncingAliases] = useState<Set<string>>(() => new Set())
   const [checking, setChecking] = useState<Set<string>>(() => new Set())
   const [deleting, setDeleting] = useState(false)
 
@@ -132,6 +135,34 @@ export default function AccountsPage() {
     }
   }
 
+  async function syncAliasCounts(id: string) {
+    setSyncingAliases((old) => new Set(old).add(id))
+    try {
+      // Listing aliases also persists the authoritative counts. Reload the local summary.
+      await request(`/api/aliases?account_id=${encodeURIComponent(id)}`)
+      await load()
+    } catch (err) {
+      show(err instanceof ApiError ? err.message : '同步别名数量失败')
+    } finally {
+      setSyncingAliases((old) => { const next = new Set(old); next.delete(id); return next })
+    }
+  }
+
+  async function handleDetach() {
+    if (!detachFor || detaching) return
+    setDetaching(true)
+    try {
+      const updated = await request<AccountSummary>(`/api/accounts/${detachFor.id}/mailbox`, { method: 'DELETE' })
+      setAccounts((old) => old.map((a) => a.id === updated.id ? updated : a))
+      setDetachFor(null)
+      show('已解除接入，读信来源已恢复为 iCloud 主邮箱')
+    } catch (err) {
+      show(err instanceof ApiError ? err.message : '解除接入失败，请重试')
+    } finally {
+      setDetaching(false)
+    }
+  }
+
   async function handleDelete() {
     if (!deleteFor) return
     setDeleting(true)
@@ -181,7 +212,7 @@ export default function AccountsPage() {
                 <th>名称</th>
                 <th>邮箱</th>
                 <th>状态</th>
-                <th>别名</th>
+                <th>别名（启用 / 总数）</th>
                 <th>凭据</th>
                 <th>iCloud Web 会话</th>
                 <th>操作</th>
@@ -205,12 +236,18 @@ export default function AccountsPage() {
                   <td>
                     <StatusBadge status={acc.status} />
                   </td>
-                  <td>
-                    <span className="cell-strong">
-                      {acc.alias_active} / {acc.alias_total}
+                  <td className="alias-counts">
+                    <span className="cell-strong" title={acc.aliases_synced_at ? `上次同步：${acc.aliases_synced_at}` : undefined}>
+                      {acc.aliases_synced_at ? `${acc.alias_active} / ${acc.alias_total}` : '待同步'}
                     </span>
+                    <button className="link-button" disabled={!acc.has_cookies || syncingAliases.has(acc.id)} onClick={() => void syncAliasCounts(acc.id)}>
+                      {syncingAliases.has(acc.id) ? '同步中…' : '同步数量'}
+                    </button>
                   </td>
-                  <td>{credText(acc)}</td>
+                  <td>
+                    {credText(acc)}
+                    <span className="cell-secondary">优先读取：{acc.mailbox?.email || 'iCloud 主邮箱'}</span>
+                  </td>
                   <td>
                     {webStatus(acc)}
                     {acc.web_session?.last_check && <span className="cell-secondary">最近检查：{acc.web_session.last_check}</span>}
@@ -232,7 +269,8 @@ export default function AccountsPage() {
                         iCloud 登录
                       </button>
                       <button onClick={() => setAppPwdFor(acc)}>设置 App 密码</button>
-                      <button onClick={() => setMailboxFor(acc)}>接入收件邮箱</button>
+                      <button onClick={() => setMailboxFor(acc)}>{acc.mailbox ? '更换收件邮箱' : '接入收件邮箱'}</button>
+                      {acc.mailbox && <button onClick={() => setDetachFor(acc)}>解除接入</button>}
                       <button onClick={() => setProxyFor(acc)}>设置代理</button>
                       <Link to={`/aliases?account_id=${acc.id}`}>别名</Link>
                       <Link to={`/inbox?account_id=${acc.id}`}>
@@ -314,6 +352,17 @@ export default function AccountsPage() {
           open
           onClose={() => setMailboxFor(null)}
           onSaved={() => { setMailboxFor(null); show('收件邮箱已接入'); void load() }}
+        />
+      )}
+      {detachFor?.mailbox && (
+        <ConfirmDialog
+          title="解除外部邮箱接入？"
+          message={`将移除「${detachFor.name}」保存的 ${detachFor.mailbox.email} 及其 IMAP 授权码，恢复读取 iCloud 主邮箱。不会删除邮件或别名，也不会修改 Apple 的转发地址。${!detachFor.has_cookies && !detachFor.has_app_password ? '此账号尚未配置 iCloud 读信凭据，解除后需先配置 App 专用密码或有效 Cookie 才能查看主邮箱列表。' : ''}`}
+          confirmLabel="确认解除"
+          open
+          busy={detaching}
+          onClose={() => { if (!detaching) setDetachFor(null) }}
+          onConfirm={() => void handleDetach()}
         />
       )}
       {deleteFor && (

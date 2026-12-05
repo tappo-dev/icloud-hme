@@ -7,6 +7,7 @@ package account
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,28 +23,30 @@ import (
 
 // Account 描述一个 iCloud 账号。
 type Account struct {
-	WebSession  WebHealth   `json:"web_session"`
-	WebFailures int         `json:"web_failures,omitempty"`
-	gate        *sync.Mutex // identity also acts as the in-flight session generation
+	mailboxRevision uint64      // invalidates IMAP verification started before a detach or replacement
+	WebSession      WebHealth   `json:"web_session"`
+	WebFailures     int         `json:"web_failures,omitempty"`
+	gate            *sync.Mutex // identity also acts as the in-flight session generation
 
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	RealEmail     string            `json:"real_email"`
-	ICloudEmail   string            `json:"icloud_email"`
-	Cookies       map[string]string `json:"cookies"`
-	Host          string            `json:"host"`
-	Proxy         string            `json:"proxy,omitempty"` // HTTP/SOCKS5 代理
-	AppPassword   string            `json:"app_password,omitempty"`
-	Mailbox       *MailboxConfig    `json:"mailbox,omitempty"`
-	Status        string            `json:"status"` // active / error
-	AliasTotal    int               `json:"alias_total"`
-	AliasActive   int               `json:"alias_active"`
-	LastValidated string            `json:"last_validated"`
-	LastError     string            `json:"last_error,omitempty"`
-	CreatedAt     string            `json:"created_at"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	RealEmail       string            `json:"real_email"`
+	ICloudEmail     string            `json:"icloud_email"`
+	Cookies         map[string]string `json:"cookies"`
+	Host            string            `json:"host"`
+	Proxy           string            `json:"proxy,omitempty"` // HTTP/SOCKS5 代理
+	AppPassword     string            `json:"app_password,omitempty"`
+	Mailbox         *MailboxConfig    `json:"mailbox,omitempty"`
+	Status          string            `json:"status"` // active / error
+	AliasesSyncedAt string            `json:"aliases_synced_at,omitempty"`
+	AliasTotal      int               `json:"alias_total"`
+	AliasActive     int               `json:"alias_active"`
+	LastValidated   string            `json:"last_validated"`
+	LastError       string            `json:"last_error,omitempty"`
+	CreatedAt       string            `json:"created_at"`
 }
 
-// MailboxConfig describes an external mailbox used to receive forwarded mail.
+// MailboxConfig selects an external IMAP inbox for reading; it does not configure forwarding.
 type MailboxConfig struct {
 	Provider string `json:"provider"`
 	Email    string `json:"email"`
@@ -332,14 +335,7 @@ func (a *Account) validateCookies() {
 	if err == nil {
 		info = client.AccountInfo()
 		a.Cookies = client.Cookies
-		if aliases, e := client.ListAliases(); e == nil {
-			a.AliasTotal = len(aliases)
-			for _, al := range aliases {
-				if al.Active {
-					a.AliasActive++
-				}
-			}
-		}
+		_, _ = a.syncAliasCounts(client.ListAliases)
 	}
 	a.observe(base, info, err, time.Now())
 	if err != nil {
@@ -393,6 +389,7 @@ func (m *Manager) UpdateMetadata(id string, input UpdateAccountInput) (Summary, 
 	}
 	if host != nil {
 		if acc.Host != *host {
+			acc.AliasesSyncedAt = ""
 			acc.invalidateWeb()
 		}
 		acc.Host = *host
@@ -613,40 +610,78 @@ func (m *Manager) imapCreds(id string) (imapEmail, appPassword string, err error
 	return imapEmail, snap.AppPassword, nil
 }
 
+var (
+	ErrMailboxChanged = errors.New("收件邮箱配置已更改，请刷新后再试")
+	ErrMailboxSave    = errors.New("收件邮箱设置未能保存，请检查数据目录")
+)
+
 // SetMailbox validates and stores an external IMAP mailbox after testing it.
-func (m *Manager) SetMailbox(id string, config MailboxConfig) error {
+func (m *Manager) SetMailbox(id string, config MailboxConfig) (Summary, error) {
 	config.Provider = strings.TrimSpace(config.Provider)
 	config.Email = strings.TrimSpace(config.Email)
 	config.IMAPHost = strings.TrimSpace(config.IMAPHost)
 	if config.Email == "" || config.IMAPHost == "" || config.Password == "" {
-		return fmt.Errorf("收件邮箱、IMAP 服务器和授权码不能为空")
+		return Summary{}, fmt.Errorf("收件邮箱、IMAP 服务器和授权码不能为空")
 	}
 	if strings.Contains(config.IMAPHost, "://") || config.IMAPPort < 1 || config.IMAPPort > 65535 {
-		return fmt.Errorf("IMAP 服务器或端口无效")
+		return Summary{}, fmt.Errorf("IMAP 服务器或端口无效")
 	}
 	m.mu.RLock()
-	_, ok := m.accounts[id]
-	m.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("账号不存在: %s", id)
+	initial := m.accounts[id]
+	if initial == nil {
+		m.mu.RUnlock()
+		return Summary{}, ErrAccountMissing
 	}
+	revision := initial.mailboxRevision
+	m.mu.RUnlock()
 	mc := mail.NewClientWithServer(config.Email, config.Password, config.IMAPHost, config.IMAPPort)
 	if err := mc.Connect(); err != nil {
-		return err
+		return Summary{}, err
 	}
 	_, err := mc.InboxCount()
 	mc.Disconnect()
 	if err != nil {
-		return err
+		return Summary{}, err
 	}
+	return m.commitVerifiedMailbox(id, initial, revision, &config)
+}
+
+func (m *Manager) commitVerifiedMailbox(id string, initial *Account, revision uint64, config *MailboxConfig) (Summary, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	acc, ok := m.accounts[id]
-	if !ok {
-		return fmt.Errorf("账号不存在: %s", id)
+	acc := m.accounts[id]
+	if acc == nil {
+		return Summary{}, ErrAccountMissing
 	}
-	acc.Mailbox = &config
-	return m.save()
+	if acc != initial || acc.mailboxRevision != revision {
+		return Summary{}, ErrMailboxChanged
+	}
+	return m.storeMailboxLocked(acc, config)
+}
+
+// ClearMailbox forgets only this account's external IMAP credentials. No network access is needed.
+func (m *Manager) ClearMailbox(id string) (Summary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	acc := m.accounts[id]
+	if acc == nil {
+		return Summary{}, ErrAccountMissing
+	}
+	return m.storeMailboxLocked(acc, nil)
+}
+
+func (m *Manager) storeMailboxLocked(acc *Account, config *MailboxConfig) (Summary, error) {
+	previous := acc.Mailbox
+	if previous != nil || config != nil {
+		acc.Mailbox = config
+		if err := m.save(); err != nil {
+			acc.Mailbox = previous
+			return Summary{}, ErrMailboxSave
+		}
+	}
+	// Even a repeated detach cancels an outstanding verification of a new mailbox.
+	acc.mailboxRevision++
+	return acc.Summary(), nil
 }
 
 // SetAppPassword 设置 iCloud 邮箱和 App 专用密码,并测试 IMAP 连接。

@@ -105,6 +105,7 @@ GET /api/accounts
       "status": "active",
       "alias_total": 15,
       "alias_active": 12,
+      "aliases_synced_at": "2026-08-04T01:00:00Z",
       "has_cookies": true,
       "has_app_password": true,
       "has_proxy": false,
@@ -117,6 +118,8 @@ GET /api/accounts
 ```
 
 **禁止出现的字段：** `cookies`、`app_password`、`proxy`。`status_message` 只映射固定文案（pending → "等待配置或验证凭据"，error → "凭据验证失败"），不返回内部错误原文。
+
+`alias_active / alias_total` 是上次同步的启用数 / 总数，不是额度。`aliases_synced_at` 缺失表示待同步（包括旧配置）。成功列出别名时保存统计；创建、停用、恢复或删除成功后会尝试重新统计。读取账号列表本身不访问 Apple。
 
 ### 5. 添加账号
 
@@ -191,6 +194,14 @@ X-CSRF-Token: <token>
 ```
 
 服务端会用 IMAP 连接验证凭据。成功返回 `Summary`；IMAP 验证失败返回 `502 UPSTREAM_FAILURE`。
+
+### 接入和解除外部收件邮箱（仅更改读信来源）
+
+`PUT /api/accounts/:id/mailbox` 验证并保存外部 IMAP 凭据（`provider`、`email`、`imap_host`、`imap_port`、`authorization_code`）。接入后优先读取这个邮箱，不合并 iCloud 主邮箱的邮件，也不会更改 Apple 的转发地址。
+
+`DELETE /api/accounts/:id/mailbox` 解除接入，无请求体。两个接口都需要管理员会话和 `X-CSRF-Token`。解除仅移除该账号在本地保存的外部邮箱配置和授权码；无需连接外部邮箱，不撤销服务商端授权、不删除邮件或别名。之后列表恢复 iCloud 主邮箱 IMAP 优先、有效 Cookie 回退。
+
+解除成功（含重复解除）返回 `200` 和不含 `mailbox` 的账号 `Summary`。账号不存在返回 `404 ACCOUNT_NOT_FOUND`；写入失败返回 `500 MAILBOX_SAVE_FAILED` 并保留原配置。若接入验证期间配置已变化，旧验证返回 `409 MAILBOX_CHANGED`，不会重新接入。
 
 ### 手动检查 iCloud Web 会话
 

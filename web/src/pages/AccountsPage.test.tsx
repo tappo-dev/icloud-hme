@@ -17,6 +17,7 @@ const accounts: AccountSummary[] = [
     icloud_email: 'active@icloud.com',
     host: 'icloud.com',
     status: 'active',
+    aliases_synced_at: '2026-08-04T09:00:00Z',
     alias_total: 15,
     alias_active: 12,
     has_cookies: true,
@@ -103,6 +104,62 @@ describe('AccountsPage', () => {
     await userEvent.click(within(row).getByRole('button', { name: '立即检查' }))
     expect(await within(row).findByText('需更新 Cookie 或重新登录')).toBeVisible()
     expect(within(row).getByText('正常')).toBeVisible()
+  })
+
+  it('只为已接入的账号显示解除操作；取消不提交，失败可重试，成功恢复主邮箱', async () => {
+    const mailbox = { provider: 'qq', email: 'external@example.test', imap_host: 'imap.example.test', imap_port: 993 }
+    let deletes = 0
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: [{ ...accounts[0], mailbox }, accounts[1]] })),
+      http.delete('/api/accounts/acc_active/mailbox', ({ request }) => {
+        expect(request.headers.get('X-CSRF-Token')).toBe('csrf-test')
+        deletes++
+        if (deletes === 1) return HttpResponse.json({ success: false, code: 'MAILBOX_SAVE_FAILED', message: '设置未能保存' }, { status: 500 })
+        return HttpResponse.json({ success: true, data: accounts[0] })
+      }),
+    )
+    renderPage()
+    const user = userEvent.setup()
+    const row = (await screen.findByText('活跃号')).closest('tr')!
+    const other = screen.getByText('等待号').closest('tr')!
+    expect(within(other).queryByRole('button', { name: '解除接入' })).toBeNull()
+    await user.click(within(other).getByRole('button', { name: '接入收件邮箱' }))
+    let dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText(/不合并两个收件箱/)).toBeVisible()
+    await user.click(within(dialog).getByRole('button', { name: '取消' }))
+    await user.click(within(row).getByRole('button', { name: '解除接入' }))
+    dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText(/external@example.test.*不会修改 Apple 的转发地址/)).toBeVisible()
+    await user.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(deletes).toBe(0)
+    await user.click(within(row).getByRole('button', { name: '解除接入' }))
+    await user.click(screen.getByRole('button', { name: '确认解除' }))
+    expect(await screen.findByText('设置未能保存')).toBeVisible()
+    expect(within(row).getByText(/优先读取：external/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '确认解除' }))
+    expect(await within(row).findByText('优先读取：iCloud 主邮箱')).toBeVisible()
+    expect(within(row).queryByRole('button', { name: '解除接入' })).toBeNull()
+    expect(deletes).toBe(2)
+  })
+
+  it('旧统计显示待同步，仅同步所选账号，真实空列表显示 0 / 0', async () => {
+    let synced = false
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: [synced
+        ? { ...accounts[0], alias_active: 0, alias_total: 0 }
+        : { ...accounts[0], aliases_synced_at: undefined, alias_active: 1, alias_total: 1 }, accounts[1]] })),
+      http.get('/api/aliases', ({ request }) => {
+        expect(new URL(request.url).searchParams.get('account_id')).toBe('acc_active')
+        synced = true
+        return HttpResponse.json({ success: true, data: { account_id: 'acc_active', count: 0, aliases: [] } })
+      }),
+    )
+    renderPage()
+    const row = (await screen.findByText('活跃号')).closest('tr')!
+    expect(within(row).getByText('待同步')).toBeVisible()
+    expect(screen.getByRole('columnheader', { name: '别名（启用 / 总数）' })).toBeVisible()
+    await userEvent.click(within(row).getByRole('button', { name: '同步数量' }))
+    expect(await screen.findByText('0 / 0')).toBeVisible()
   })
 
   it('添加账号:校验必填、请求期间禁用、成功刷新', async () => {

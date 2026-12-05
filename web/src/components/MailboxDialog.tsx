@@ -51,7 +51,8 @@ export default function MailboxDialog({ accountId, current, open, onClose, onSav
   }
 
   return (
-    <Dialog title="接入收件邮箱" open={open} onClose={onClose}>
+    <Dialog title={current ? '更换收件邮箱' : '接入收件邮箱'} open={open} onClose={onClose}>
+      <p className="alert-info">默认读取 iCloud 主邮箱。接入后会优先读取这个外部邮箱，不合并两个收件箱，也不会更改 Apple「隐藏邮件地址」的转发地址。你可以随时在账号页解除接入。</p>
       {error && <div className="alert-error" role="alert">{error}</div>}
       <div className="form-field">
         <label htmlFor="mailbox-provider">邮箱服务商</label>

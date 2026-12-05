@@ -136,7 +136,7 @@ func TestAccountLoginResponseNoSecrets(t *testing.T) {
 		switch key {
 		case "id", "name", "real_email", "icloud_email", "host", "status", "alias_total",
 			"alias_active", "has_cookies", "has_app_password", "has_proxy",
-			"last_validated", "status_message", "created_at", "web_session":
+			"last_validated", "status_message", "created_at", "web_session", "aliases_synced_at":
 		default:
 			t.Fatalf("登录响应包含意外字段 %q", key)
 		}
@@ -272,6 +272,50 @@ func TestSessionCheckRequiresAdminAndCSRF(t *testing.T) {
 		}
 		if status == 200 && (!strings.Contains(body, `"state":"valid"`) || strings.Contains(body, `"cookies":`)) {
 			t.Fatalf("unexpected summary: %s", body)
+		}
+	}
+}
+
+func TestDetachMailboxRequiresAuthAndReturnsRedactedSummary(t *testing.T) {
+	dir := t.TempDir()
+	writeSecretAccounts(t, dir)
+	file := filepath.Join(dir, "accounts.json")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.Replace(string(data), `"name": "秘密账号",`, `"name":"秘密账号","mailbox":{"email":"external@example.test","password":"imap-credential"},`, 1))
+	if err = os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := account.NewManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	s := newWithBackend(&managerBackend{mgr: mgr}, Config{AdminPassword: "admin-pass-2026-strong"})
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	sess, csrf := login(t, ts, "admin-pass-2026-strong")
+	for _, tc := range []struct {
+		id, session, csrf string
+		want              int
+	}{{"acc_secret", "", "", 401}, {"acc_secret", sess, "", 403}, {"missing", sess, csrf, 404}, {"acc_secret", sess, csrf, 200}, {"acc_secret", sess, csrf, 200}} {
+		r := authedReq(t, ts, "DELETE", "/api/accounts/"+tc.id+"/mailbox", "")
+		if tc.session != "" {
+			r.AddCookie(&http.Cookie{Name: "hme_session", Value: tc.session})
+		}
+		r.Header.Set("X-CSRF-Token", tc.csrf)
+		status, body, _ := do(t, r)
+		if status != tc.want {
+			t.Fatalf("expected %d got %d", tc.want, status)
+		}
+		a, _ := mgr.GetAccount("acc_secret")
+		if status != 200 && a.Mailbox == nil {
+			t.Fatal("unauthorized or unrelated request changed mailbox")
+		}
+		if status == 200 && (a.Mailbox != nil || !strings.Contains(body, `"id":"acc_secret"`) || strings.Contains(body, `"mailbox":`) || strings.Contains(body, "imap-credential") || strings.Contains(body, "cookie-secret") || strings.Contains(body, "app-secret")) {
+			t.Fatal("incorrect detach response")
 		}
 	}
 }

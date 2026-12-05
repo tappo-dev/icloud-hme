@@ -55,3 +55,18 @@ func TestRequestOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAliasListDistinguishesEmptyFromFailure(t *testing.T) {
+	for _, input := range []string{`<error>`, `{"success":false,"result":{"hmeEmails":[]}}`, `{}`, `{"result":{"hmeEmails":[{"label":"unknown"}]}}`} {
+		if _, err := parseAliasList(input); err == nil {
+			t.Fatalf("malformed response accepted: %s", input)
+		}
+	}
+	if rows, err := parseAliasList(`{"success":true,"result":{"hmeEmails":[]}}`); err != nil || rows == nil || len(rows) != 0 {
+		t.Fatalf("empty list: %v %v", rows, err)
+	}
+	rows, err := parseAliasList(`{"result":{"hmeEmails":[{"hme":"one@example.test","isActive":false},{"hme":"two@example.test","isActive":true}]}}`)
+	if err != nil || len(rows) != 2 || !rows[0].Active || rows[1].Active {
+		t.Fatalf("mixed list: %v %v", rows, err)
+	}
+}

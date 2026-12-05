@@ -139,7 +139,10 @@ func (m *Manager) commit(base *Account, cookies map[string]string, info *hme.Acc
 		// No other writer of this generation can run while its gate is held.
 		a.Cookies = maps.Clone(cookies)
 	}
+	// Alias work and cookie writeback share the same per-account gate and atomic save.
+	a.AliasActive, a.AliasTotal, a.AliasesSyncedAt = base.AliasActive, base.AliasTotal, base.AliasesSyncedAt
 	if replacement {
+		a.AliasActive, a.AliasTotal, a.AliasesSyncedAt = 0, 0, ""
 		a.WebSession = WebHealth{}
 		a.WebFailures = 0
 		a.Status = "active"
@@ -192,6 +195,9 @@ func (m *Manager) checkWebSession(ctx context.Context, id string, ifDue time.Dur
 
 // WithHME and WithWebMail share a single generation/commit path with keepalive.
 func (m *Manager) WithHME(id string, fn func(*hme.Client) error) error {
+	return m.withHME(id, func(c *hme.Client, _ *Account) error { return fn(c) })
+}
+func (m *Manager) withHME(id string, fn func(*hme.Client, *Account) error) error {
 	a, err := m.acquire(id, businessSession)
 	if err != nil {
 		return err
@@ -202,7 +208,7 @@ func (m *Manager) WithHME(id string, fn func(*hme.Client) error) error {
 		return err
 	}
 	defer c.Close()
-	err = fn(c)
+	err = fn(c, a)
 	if _, saveErr := m.commit(a, c.Cookies, c.AccountInfo(), err, false); saveErr != nil {
 		return saveErr
 	}

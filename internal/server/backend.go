@@ -52,6 +52,7 @@ type Backend interface {
 	UpdateCookies(string, string) (account.Summary, error)
 	SetAppPassword(string, string, string) (account.Summary, error)
 	SetMailbox(string, account.MailboxConfig) (account.Summary, error)
+	ClearMailbox(string) (account.Summary, error)
 	LoginAccount(string, string, string) (account.Summary, error)
 	RemoveAccount(string) bool
 	CreateAlias(string, string) (*hme.CreateResult, error)
@@ -147,17 +148,32 @@ func (b *managerBackend) SetAppPassword(id, icloudEmail, appPassword string) (ac
 
 // SetMailbox configures and verifies an external IMAP mailbox.
 func (b *managerBackend) SetMailbox(id string, config account.MailboxConfig) (account.Summary, error) {
-	if err := b.mgr.SetMailbox(id, config); err != nil {
-		if strings.Contains(err.Error(), "账号不存在") {
-			return account.Summary{}, &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
-		}
-		return account.Summary{}, &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "收件邮箱验证失败,请检查邮箱、授权码和 IMAP 配置"}
+	sum, err := b.mgr.SetMailbox(id, config)
+	if err != nil {
+		return account.Summary{}, mailboxError(err)
 	}
-	sum, ok := b.mgr.GetAccount(id)
-	if !ok {
-		return account.Summary{}, &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
+	return sum, nil
+}
+
+func (b *managerBackend) ClearMailbox(id string) (account.Summary, error) {
+	sum, err := b.mgr.ClearMailbox(id)
+	if err != nil {
+		return account.Summary{}, mailboxError(err)
 	}
-	return sum.Summary(), nil
+	return sum, nil
+}
+
+func mailboxError(err error) *BackendError {
+	switch {
+	case errors.Is(err, account.ErrAccountMissing):
+		return &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
+	case errors.Is(err, account.ErrMailboxChanged):
+		return &BackendError{Status: http.StatusConflict, Code: "MAILBOX_CHANGED", Message: account.ErrMailboxChanged.Error()}
+	case errors.Is(err, account.ErrMailboxSave):
+		return &BackendError{Status: http.StatusInternalServerError, Code: "MAILBOX_SAVE_FAILED", Message: account.ErrMailboxSave.Error()}
+	default:
+		return &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "收件邮箱验证失败，请检查邮箱、授权码和 IMAP 配置"}
+	}
 }
 
 // LoginAccount 使用 iCloud 密码登录账号,成功只返回 Summary,绝不返回 Cookies。
@@ -203,27 +219,30 @@ func (b *managerBackend) RemoveAccount(id string) bool {
 
 // Run business requests and commit their session updates even when a later operation fails.
 func (b *managerBackend) CreateAlias(id, label string) (result *hme.CreateResult, err error) {
-	err = b.mgr.WithHME(id, func(c *hme.Client) error { var e error; result, e = c.CreateAlias(label, 5); return e })
+	err = b.mgr.MutateAliases(id, func(c *hme.Client) error { var e error; result, e = c.CreateAlias(label, 5); return e })
 	return result, businessErr("创建邮箱失败", err)
 }
 func (b *managerBackend) ListAliases(id string) (result []hme.Alias, err error) {
-	err = b.mgr.WithHME(id, func(c *hme.Client) error { var e error; result, e = c.ListAliases(); return e })
+	result, err = b.mgr.ListAliases(id)
 	return result, businessErr("获取别名列表失败", err)
 }
 func (b *managerBackend) SetAliasActive(id, alias string, active bool) (success bool, err error) {
-	err = b.mgr.WithHME(id, func(c *hme.Client) error {
+	err = b.mgr.MutateAliases(id, func(c *hme.Client) error {
 		var e error
 		if active {
 			success, e = c.ReactivateHME(alias)
 		} else {
 			success, e = c.DeactivateHME(alias)
 		}
+		if e == nil && !success {
+			return errors.New("iCloud 未确认别名状态变更")
+		}
 		return e
 	})
 	return success, businessErr("更新别名状态失败", err)
 }
 func (b *managerBackend) DeleteAlias(id, alias string) error {
-	return businessErr("删除失败", b.mgr.WithHME(id, func(c *hme.Client) error { return c.Delete(alias) }))
+	return businessErr("删除失败", b.mgr.MutateAliases(id, func(c *hme.Client) error { return c.Delete(alias) }))
 }
 
 // ListInbox 读取收件箱摘要:IMAP (App Password) 优先,Web API (Cookie) 回退。

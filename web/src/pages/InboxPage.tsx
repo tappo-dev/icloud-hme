@@ -178,6 +178,8 @@ export default function InboxPage() {
     setSearchParams({ account_id: id }, { replace: true })
   }
 
+  const selectedAccount = accounts.find((a) => a.id === accountId)
+  const externalMailbox = selectedAccount?.mailbox?.email
   const methodText = result?.method === 'imap' ? 'IMAP' : 'Web API'
 
   return (
@@ -253,6 +255,15 @@ export default function InboxPage() {
         </div>
       </div>
 
+      {selectedAccount && (
+        <p className="hint">
+          {externalMailbox ? `优先读取外部邮箱：${externalMailbox}。` : '读信来源：iCloud 主邮箱。'}
+          {externalMailbox && (result?.method === 'web_api'
+            ? '本次列表已回退到 iCloud 主邮箱。'
+            : '可在账号页解除接入，恢复读取主邮箱。')}
+          {' 读信来源不会改变 Apple 的邮件转发地址。'}
+        </p>
+      )}
       <AsyncState
         loading={loading}
         error={error}

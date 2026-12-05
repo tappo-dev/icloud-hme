@@ -151,6 +151,15 @@ func (s *Server) setAppPasswordHandler(c *gin.Context) {
 	ok(c, sum)
 }
 
+func (s *Server) clearMailboxHandler(c *gin.Context) {
+	sum, err := s.be.ClearMailbox(c.Param("id"))
+	if err != nil {
+		backendFail(c, err)
+		return
+	}
+	ok(c, sum)
+}
+
 type setMailboxReq struct {
 	Provider          string `json:"provider"`
 	Email             string `json:"email"`

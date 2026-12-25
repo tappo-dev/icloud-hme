@@ -1,9 +1,10 @@
 import { http, HttpResponse } from 'msw'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it } from 'vitest'
 import InboxPage from './InboxPage'
+import { extractVerificationCode } from '../utils/verificationCode'
 import { server } from '../test/server'
 import { setCSRFToken } from '../api/client'
 import { ToastProvider } from '../components/ToastProvider'
@@ -279,5 +280,74 @@ describe('InboxPage', () => {
     )
     renderPage()
     expect(await screen.findByText('—')).toBeInTheDocument()
+  })
+
+  it('Web API 模式下点击主题展示完整正文与验证码，并支持删除邮件', async () => {
+    let detailUrl = ''
+    let deleteUrl = ''
+    const webResult: InboxResult = {
+      account_id: 'acc_1',
+      count: 1,
+      method: 'web_api',
+      messages: [
+        {
+          id: 'thread:999888777666',
+          from: 'ChatGPT <noreply@openai.com>',
+          to: '',
+          subject: 'Your temporary ChatGPT verification code',
+          date: '2026-12-26T00:05:00+08:00',
+          preview: 'Enter this temporary verification code',
+        },
+      ],
+    }
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: accounts })),
+      http.get('/api/inbox', () => HttpResponse.json({ success: true, data: webResult })),
+      http.get('/api/inbox/:messageId', ({ request }) => {
+        detailUrl = request.url
+        return HttpResponse.json({
+          success: true,
+          data: {
+            ...webResult.messages[0],
+            to: 'alias123@icloud.com',
+            body: 'Enter this temporary verification code to continue:\n\n482913\n\nThis code expires in 10 minutes.',
+            content_type: 'text/plain',
+          },
+        })
+      }),
+      http.delete('/api/inbox/:messageId', ({ request }) => {
+        deleteUrl = request.url
+        return HttpResponse.json({ success: true, data: { id: 'thread:999888777666' } })
+      }),
+    )
+
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: 'Your temporary ChatGPT verification code' }))
+
+    expect(await screen.findByText('482913')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /复制验证码/ })).toBeInTheDocument()
+    expect(screen.getByText(/This code expires in 10 minutes/)).toBeInTheDocument()
+    const parsedDetailUrl = new URL(detailUrl)
+    expect(parsedDetailUrl.pathname).toBe('/api/inbox/thread%3A999888777666')
+    expect(parsedDetailUrl.searchParams.get('account_id')).toBe('acc_1')
+    expect(parsedDetailUrl.searchParams.get('method')).toBe('web_api')
+
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '删除邮件' }))
+    await user.click(await screen.findByRole('button', { name: '确认删除' }))
+    await waitFor(() => {
+      const parsedDeleteUrl = new URL(deleteUrl)
+      expect(parsedDeleteUrl.pathname).toBe('/api/inbox/thread%3A999888777666')
+      expect(parsedDeleteUrl.searchParams.get('account_id')).toBe('acc_1')
+      expect(parsedDeleteUrl.searchParams.get('method')).toBe('web_api')
+    })
+  })
+
+  it('extractVerificationCode 只在验证码语境下提取有效验证码', () => {
+    expect(
+      extractVerificationCode('Your temporary ChatGPT verification code', 'Enter this code:\n\n482913\n'),
+    ).toBe('482913')
+    expect(extractVerificationCode('登录通知', '您的验证码为：654321，5分钟内有效')).toBe('654321')
+    expect(extractVerificationCode('Apple 订单确认', '感谢您在 2026 年购买商品')).toBeNull()
   })
 })

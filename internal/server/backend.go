@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"icloud-hme/internal/account"
@@ -61,8 +62,8 @@ type Backend interface {
 	UpdateAliasLabel(string, string, string) error
 	DeleteAlias(string, string) error
 	ListInbox(InboxQuery) (InboxResult, error)
-	GetMessage(string, uint32) (*mail.FullMessage, error)
-	DeleteMessage(string, uint32) error
+	GetMessage(accountID, messageID, method string) (*mail.FullMessage, error)
+	DeleteMessage(accountID, messageID, method string) error
 	Reload() error
 }
 
@@ -291,33 +292,99 @@ func (b *managerBackend) ListInbox(q InboxQuery) (InboxResult, error) {
 	return InboxResult{AccountID: q.AccountID, Alias: q.Alias, Count: len(messages), Messages: messages, Method: "web_api"}, nil
 }
 
-func (b *managerBackend) GetMessage(accountID string, uid uint32) (*mail.FullMessage, error) {
-	mc, err := b.mgr.MailClient(accountID)
-	if err != nil {
-		return nil, mapAccountErr(err)
+func parseIMAPUID(messageID string) (uint32, bool) {
+	uid, err := strconv.ParseUint(messageID, 10, 32)
+	if err != nil || uid == 0 {
+		return 0, false
 	}
-	if err := mc.Connect(); err != nil {
-		return nil, &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "读取邮件失败"}
+	return uint32(uid), true
+}
+
+func mapIMAPMessageErr(msg string, err error) *BackendError {
+	if errors.Is(err, account.ErrAccountMissing) || strings.Contains(err.Error(), "账号不存在") {
+		return &BackendError{Status: http.StatusNotFound, Code: "ACCOUNT_NOT_FOUND", Message: "账号不存在"}
 	}
-	defer mc.Disconnect()
-	message, err := mc.GetFull(uid)
+	if strings.Contains(err.Error(), "未设置") {
+		return &BackendError{Status: http.StatusBadRequest, Code: "VALIDATION_ERROR", Message: err.Error()}
+	}
+	return &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: msg}
+}
+
+func (b *managerBackend) GetMessage(accountID, messageID, method string) (*mail.FullMessage, error) {
+	if method == "imap" {
+		uid, ok := parseIMAPUID(messageID)
+		if !ok {
+			return nil, &BackendError{Status: http.StatusBadRequest, Code: "VALIDATION_ERROR", Message: "account_id 或邮件 ID 无效"}
+		}
+		var message *mail.FullMessage
+		err := b.mgr.WithMailClient(accountID, func(mc *mail.Client) error {
+			var e error
+			message, e = mc.GetFull(uid)
+			return e
+		})
+		if err != nil {
+			return nil, mapIMAPMessageErr("读取邮件详情失败", err)
+		}
+		return message, nil
+	}
+
+	if method == "" {
+		if uid, ok := parseIMAPUID(messageID); ok {
+			var message *mail.FullMessage
+			err := b.mgr.WithMailClient(accountID, func(mc *mail.Client) error {
+				var e error
+				message, e = mc.GetFull(uid)
+				return e
+			})
+			if err == nil {
+				return message, nil
+			}
+		}
+	}
+
+	var message *mail.FullMessage
+	err := b.mgr.WithWebMail(accountID, func(wc *mail.WebClient) error {
+		var e error
+		message, e = wc.GetMessage(messageID)
+		return e
+	})
 	if err != nil {
-		return nil, &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "读取邮件详情失败"}
+		return nil, businessErr("读取邮件详情失败", err)
 	}
 	return message, nil
 }
 
-func (b *managerBackend) DeleteMessage(accountID string, uid uint32) error {
-	mc, err := b.mgr.MailClient(accountID)
+func (b *managerBackend) DeleteMessage(accountID, messageID, method string) error {
+	if method == "imap" {
+		uid, ok := parseIMAPUID(messageID)
+		if !ok {
+			return &BackendError{Status: http.StatusBadRequest, Code: "VALIDATION_ERROR", Message: "account_id 或邮件 ID 无效"}
+		}
+		err := b.mgr.WithMailClient(accountID, func(mc *mail.Client) error {
+			return mc.Delete(uid)
+		})
+		if err != nil {
+			return mapIMAPMessageErr("删除邮件失败", err)
+		}
+		return nil
+	}
+
+	if method == "" {
+		if uid, ok := parseIMAPUID(messageID); ok {
+			err := b.mgr.WithMailClient(accountID, func(mc *mail.Client) error {
+				return mc.Delete(uid)
+			})
+			if err == nil {
+				return nil
+			}
+		}
+	}
+
+	err := b.mgr.WithWebMail(accountID, func(wc *mail.WebClient) error {
+		return wc.DeleteMessage(messageID)
+	})
 	if err != nil {
-		return mapAccountErr(err)
-	}
-	if err := mc.Connect(); err != nil {
-		return &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "删除邮件失败"}
-	}
-	defer mc.Disconnect()
-	if err := mc.Delete(uid); err != nil {
-		return &BackendError{Status: http.StatusBadGateway, Code: "UPSTREAM_FAILURE", Message: "删除邮件失败"}
+		return businessErr("删除邮件失败", err)
 	}
 	return nil
 }

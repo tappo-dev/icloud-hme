@@ -45,6 +45,10 @@ type fakeBackend struct {
 	aliasDeleteID                    string
 	aliasDeleteErr                   error
 	listInboxQuery                   InboxQuery
+	getMsgAccount, getMsgID          string
+	getMsgMethod                     string
+	deleteMsgAccount, deleteMsgID    string
+	deleteMsgMethod                  string
 	reloadCount                      int
 }
 
@@ -152,11 +156,18 @@ func (f *fakeBackend) ListInbox(q InboxQuery) (InboxResult, error) {
 	return f.inbox, nil
 }
 
-func (f *fakeBackend) GetMessage(accountID string, uid uint32) (*mail.FullMessage, error) {
-	return &mail.FullMessage{Message: mail.Message{ID: fmt.Sprint(uid)}}, nil
+func (f *fakeBackend) GetMessage(accountID, messageID, method string) (*mail.FullMessage, error) {
+	f.getMsgAccount, f.getMsgID, f.getMsgMethod = accountID, messageID, method
+	return &mail.FullMessage{
+		Message: mail.Message{ID: messageID, Subject: "Test"},
+		Body:    "Your verification code is 123456",
+	}, nil
 }
 
-func (f *fakeBackend) DeleteMessage(accountID string, uid uint32) error { return nil }
+func (f *fakeBackend) DeleteMessage(accountID, messageID, method string) error {
+	f.deleteMsgAccount, f.deleteMsgID, f.deleteMsgMethod = accountID, messageID, method
+	return nil
+}
 
 func (f *fakeBackend) Reload() error {
 	f.reloadCount++
@@ -269,5 +280,43 @@ func TestUpdateAliasLabel(t *testing.T) {
 	f.labelErr = &BackendError{Status: 502, Code: "UPSTREAM_FAILURE", Message: "修改标签失败"}
 	if got := call(body, csrf, true); got != 502 {
 		t.Fatalf("upstream: %d", got)
+	}
+}
+
+func TestInboxMessageGetAndDeleteAcceptsWebAPIThreadIDs(t *testing.T) {
+	f := &fakeBackend{}
+	_, ts := newTestServer(f)
+	defer ts.Close()
+	cookie, csrf := login(t, ts, "admin-pass-2026-strong")
+
+	// Web API string thread ID should succeed for GET
+	req := authedReq(t, ts, "GET", "/api/inbox/thread%3A999888777666?account_id=acc_1&method=web_api", "")
+	req.AddCookie(&http.Cookie{Name: "hme_session", Value: cookie})
+	code, body, _ := do(t, req)
+	if code != 200 || f.getMsgAccount != "acc_1" || f.getMsgID != "thread:999888777666" || f.getMsgMethod != "web_api" {
+		t.Fatalf("GET web_api failed: code=%d body=%s f=%+v", code, body, f)
+	}
+
+	// Web API string thread ID should succeed for DELETE with CSRF
+	delReq := authedReq(t, ts, "DELETE", "/api/inbox/thread%3A999888777666?account_id=acc_1&method=web_api", "")
+	delReq.AddCookie(&http.Cookie{Name: "hme_session", Value: cookie})
+	delReq.Header.Set("X-CSRF-Token", csrf)
+	code, body, _ = do(t, delReq)
+	if code != 200 || f.deleteMsgAccount != "acc_1" || f.deleteMsgID != "thread:999888777666" || f.deleteMsgMethod != "web_api" {
+		t.Fatalf("DELETE web_api failed: code=%d body=%s f=%+v", code, body, f)
+	}
+
+	// Non-numeric ID with explicit method=imap must still be rejected
+	badImap := authedReq(t, ts, "GET", "/api/inbox/thread%3A123?account_id=acc_1&method=imap", "")
+	badImap.AddCookie(&http.Cookie{Name: "hme_session", Value: cookie})
+	if code, _, _ = do(t, badImap); code != 400 {
+		t.Fatalf("expected 400 for non-numeric imap ID, got %d", code)
+	}
+
+	// Invalid method query param must be rejected
+	badMethod := authedReq(t, ts, "GET", "/api/inbox/123?account_id=acc_1&method=bogus", "")
+	badMethod.AddCookie(&http.Cookie{Name: "hme_session", Value: cookie})
+	if code, _, _ = do(t, badMethod); code != 400 {
+		t.Fatalf("expected 400 for invalid method, got %d", code)
 	}
 }

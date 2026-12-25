@@ -230,14 +230,40 @@ func (s *Server) listInboxHandler(c *gin.Context) {
 	ok(c, result)
 }
 
+func parseInboxMethod(raw string) (string, bool) {
+	switch strings.TrimSpace(raw) {
+	case "":
+		return "", true
+	case "imap", "web_api":
+		return strings.TrimSpace(raw), true
+	default:
+		return "", false
+	}
+}
+
+func validateMessageID(raw, method string) (string, bool) {
+	id := strings.TrimSpace(raw)
+	if id == "" || len(id) > 256 || strings.ContainsAny(id, "\r\n\t ") {
+		return "", false
+	}
+	if method == "imap" {
+		uid, err := strconv.ParseUint(id, 10, 32)
+		if err != nil || uid == 0 {
+			return "", false
+		}
+	}
+	return id, true
+}
+
 func (s *Server) getMessageHandler(c *gin.Context) {
-	accountID := c.Query("account_id")
-	uid, err := strconv.ParseUint(c.Param("message_id"), 10, 32)
-	if accountID == "" || err != nil {
+	accountID := strings.TrimSpace(c.Query("account_id"))
+	method, methodOK := parseInboxMethod(c.Query("method"))
+	messageID, idOK := validateMessageID(c.Param("message_id"), method)
+	if accountID == "" || !methodOK || !idOK {
 		failCode(c, http.StatusBadRequest, "VALIDATION_ERROR", "account_id 或邮件 ID 无效")
 		return
 	}
-	message, err := s.be.GetMessage(accountID, uint32(uid))
+	message, err := s.be.GetMessage(accountID, messageID, method)
 	if err != nil {
 		backendFail(c, err)
 		return
@@ -246,17 +272,18 @@ func (s *Server) getMessageHandler(c *gin.Context) {
 }
 
 func (s *Server) deleteMessageHandler(c *gin.Context) {
-	accountID := c.Query("account_id")
-	uid, err := strconv.ParseUint(c.Param("message_id"), 10, 32)
-	if accountID == "" || err != nil {
+	accountID := strings.TrimSpace(c.Query("account_id"))
+	method, methodOK := parseInboxMethod(c.Query("method"))
+	messageID, idOK := validateMessageID(c.Param("message_id"), method)
+	if accountID == "" || !methodOK || !idOK {
 		failCode(c, http.StatusBadRequest, "VALIDATION_ERROR", "account_id 或邮件 ID 无效")
 		return
 	}
-	if err := s.be.DeleteMessage(accountID, uint32(uid)); err != nil {
+	if err := s.be.DeleteMessage(accountID, messageID, method); err != nil {
 		backendFail(c, err)
 		return
 	}
-	ok(c, gin.H{"id": c.Param("message_id")})
+	ok(c, gin.H{"id": messageID})
 }
 
 // parseInboxInt 解析整数参数,非法或越界返回错误(不再静默变成 0)。

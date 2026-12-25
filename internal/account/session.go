@@ -223,6 +223,9 @@ func (m *Manager) WithWebMail(id string, fn func(*mail.WebClient) error) error {
 		if err != nil {
 			return err
 		}
+		if ws := c.MailWSURL(); ws != "" {
+			wc.SetMailWSURL(ws)
+		}
 		defer wc.Close()
 		return fn(wc)
 	})

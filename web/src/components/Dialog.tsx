@@ -4,11 +4,12 @@ interface DialogProps {
   title: string
   open: boolean
   onClose: () => void
+  className?: string
   children: ReactNode
 }
 
 /** 可访问 Dialog:Escape 关闭、焦点圈定、关闭后回到触发按钮 */
-export default function Dialog({ title, open, onClose, children }: DialogProps) {
+export default function Dialog({ title, open, onClose, className, children }: DialogProps) {
   const ref = useRef<HTMLDivElement>(null)
   const closeFromKey = useEffectEvent(onClose)
 
@@ -60,7 +61,7 @@ export default function Dialog({ title, open, onClose, children }: DialogProps) 
       <button type="button" className="dialog-scrim" aria-label="关闭对话框" tabIndex={-1} onClick={onClose} />
       <div
         ref={ref}
-        className="dialog"
+        className={className ? `dialog ${className}` : 'dialog'}
         role="dialog"
         aria-modal="true"
         aria-label={title}

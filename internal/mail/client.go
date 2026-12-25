@@ -5,9 +5,12 @@
 package mail
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
 	"sort"
@@ -385,7 +388,8 @@ func (c *Client) GetFull(uid uint32) (*FullMessage, error) {
 	seqset := new(imap.SeqSet)
 	seqset.AddNum(uid)
 
-	items := []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchInternalDate, imap.FetchRFC822}
+	section := &imap.BodySectionName{Peek: true}
+	items := []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchInternalDate, section.FetchItem()}
 	messages := make(chan *imap.Message, 1)
 	done := make(chan error, 1)
 	go func() {
@@ -401,12 +405,18 @@ func (c *Client) GetFull(uid uint32) (*FullMessage, error) {
 	}
 
 	full := &FullMessage{Message: toMessage(msg)}
-	// 解析正文
-	if r := msg.GetBody(&imap.BodySectionName{}); r != nil {
+	// 解析正文(兼容 BODY.PEEK[] 与 BODY[])
+	for _, s := range []*imap.BodySectionName{section, {}} {
+		r := msg.GetBody(s)
+		if r == nil {
+			continue
+		}
 		if em, err := mail.ReadMessage(r); err == nil {
 			body, _ := readBody(em)
 			full.Body = body
+			full.Preview = body
 			full.ContentType = em.Header.Get("Content-Type")
+			break
 		}
 	}
 	return full, nil
@@ -501,26 +511,125 @@ func decodeHeader(s string) string {
 	return out
 }
 
-// readBody 读取邮件正文,优先 text/plain,其次从 HTML 提取纯文本。
+// readBody 读取邮件正文,递归解析 multipart,优先 text/plain,其次从 HTML 提取纯文本。
 func readBody(msg *mail.Message) (string, error) {
-	ct := msg.Header.Get("Content-Type")
-	if strings.HasPrefix(ct, "text/html") {
-		raw, _ := io.ReadAll(msg.Body)
-		// quoted-printable 解码
-		if strings.Contains(msg.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
-			r := quotedprintable.NewReader(strings.NewReader(string(raw)))
-			raw, _ = io.ReadAll(r)
-		}
-		return sanitizePreview(string(raw)), nil
-	}
-	// 默认当 text/plain
-	raw, err := io.ReadAll(msg.Body)
+	plain, htmlText, err := extractMIMEBody(
+		msg.Header.Get("Content-Type"),
+		msg.Header.Get("Content-Transfer-Encoding"),
+		msg.Body,
+		0,
+	)
 	if err != nil {
 		return "", err
 	}
-	if strings.Contains(msg.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
-		r := quotedprintable.NewReader(strings.NewReader(string(raw)))
-		raw, _ = io.ReadAll(r)
+	if plain != "" {
+		return plain, nil
 	}
-	return sanitizePlainPreview(string(raw)), nil
+	return htmlText, nil
+}
+
+func extractMIMEBody(contentType, transferEncoding string, r io.Reader, depth int) (plain, htmlText string, err error) {
+	if depth > 8 {
+		return "", "", nil
+	}
+	mediaType, params, parseErr := mime.ParseMediaType(contentType)
+	if parseErr != nil {
+		mediaType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+		params = nil
+	}
+	mediaType = strings.ToLower(mediaType)
+
+	if strings.HasPrefix(mediaType, "multipart/") {
+		boundary := ""
+		if params != nil {
+			boundary = params["boundary"]
+		}
+		if boundary == "" {
+			return "", "", nil
+		}
+		mr := multipart.NewReader(r, boundary)
+		var plains, htmls []string
+		for {
+			part, nextErr := mr.NextPart()
+			if nextErr == io.EOF {
+				break
+			}
+			if nextErr != nil {
+				break
+			}
+			disp, _, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+			if strings.EqualFold(disp, "attachment") {
+				_ = part.Close()
+				continue
+			}
+			pPlain, pHTML, _ := extractMIMEBody(
+				part.Header.Get("Content-Type"),
+				part.Header.Get("Content-Transfer-Encoding"),
+				part,
+				depth+1,
+			)
+			_ = part.Close()
+			if pPlain != "" {
+				plains = append(plains, pPlain)
+			}
+			if pHTML != "" {
+				htmls = append(htmls, pHTML)
+			}
+		}
+		return strings.Join(plains, "\n\n"), strings.Join(htmls, "\n\n"), nil
+	}
+
+	raw, err := decodeTransferAndCharset(r, transferEncoding, params["charset"])
+	if err != nil {
+		return "", "", err
+	}
+	switch {
+	case mediaType == "text/html":
+		return "", sanitizePreview(raw), nil
+	case mediaType == "" || mediaType == "text/plain":
+		return sanitizePlainPreview(raw), "", nil
+	default:
+		return "", "", nil
+	}
+}
+
+func decodeTransferAndCharset(r io.Reader, transferEncoding, cs string) (string, error) {
+	enc := strings.ToLower(strings.TrimSpace(transferEncoding))
+	switch enc {
+	case "quoted-printable":
+		r = quotedprintable.NewReader(r)
+	case "base64":
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return "", err
+		}
+		cleaned := bytes.Map(func(ch rune) rune {
+			if ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
+				return -1
+			}
+			return ch
+		}, raw)
+		decoded, decErr := base64.StdEncoding.DecodeString(string(cleaned))
+		if decErr != nil {
+			decoded, decErr = base64.RawStdEncoding.DecodeString(strings.TrimRight(string(cleaned), "="))
+			if decErr != nil {
+				return string(raw), nil
+			}
+		}
+		r = bytes.NewReader(decoded)
+	}
+
+	if cs != "" {
+		lowerCS := strings.ToLower(strings.TrimSpace(cs))
+		if lowerCS != "utf-8" && lowerCS != "utf8" && lowerCS != "us-ascii" && lowerCS != "ascii" {
+			if cr, err := charset.Reader(lowerCS, r); err == nil {
+				r = cr
+			}
+		}
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }

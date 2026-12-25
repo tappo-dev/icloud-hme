@@ -81,6 +81,7 @@ type Client struct {
 	dsid        string // 从 validate 响应提取
 	clientID    string // UUID,每次会话生成
 	mailURL     string
+	mailWSURL   string
 	accountInfo *AccountInfo
 }
 
@@ -356,6 +357,7 @@ func (c *Client) ValidateWebSession(ctx context.Context) error {
 	c.dsid = ""
 	c.serviceURL = ""
 	c.mailURL = ""
+	c.mailWSURL = ""
 	var body string
 	var inconclusive error
 	// Probe each region with the original session. An error page or a regional
@@ -412,10 +414,11 @@ func (c *Client) ValidateWebSession(ctx context.Context) error {
 		c.serviceURL = strings.TrimSuffix(c.serviceURL, ":443")
 	}
 
-	c.mailURL = data.Get("webservices.mccgateway.url").String()
-	if c.mailURL != "" && !strings.Contains(c.mailURL, "://") {
-		c.mailURL = "https://" + c.mailURL
-	}
+	c.mailURL = normalizeServiceURL(data.Get("webservices.mccgateway.url").String())
+	c.mailWSURL = normalizeServiceURL(firstNonEmpty(
+		data.Get("webservices.mailws.url").String(),
+		data.Get("webservices.mail.url").String(),
+	))
 	dsInfo := data.Get("dsInfo")
 	c.dsid = dsInfo.Get("dsid").String()
 	info := &AccountInfo{
@@ -438,7 +441,21 @@ func (c *Client) ValidateWebSession(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) MailURL() string { return c.mailURL }
+func (c *Client) MailURL() string   { return c.mailURL }
+func (c *Client) MailWSURL() string { return c.mailWSURL }
+
+func normalizeServiceURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	raw = strings.TrimRight(raw, "/")
+	raw = strings.TrimSuffix(raw, ":443")
+	return raw
+}
 
 func (c *Client) Close() { c.httpc.CloseIdleConnections() }
 

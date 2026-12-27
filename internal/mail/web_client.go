@@ -374,7 +374,11 @@ func (c *WebClient) GetMessage(threadID string) (*FullMessage, error) {
 			text, ct, html := extractWebBody(meta.Parts, []string{"2.1"}, fallbackResp)
 			// 回退也没有内容时保留首次结果(如只含图片的 HTML)
 			if text != "" || html != "" {
-				msgResp, bodyText, chosenCT, rawHTML = fallbackResp, text, ct, html
+				msgResp, bodyText, chosenCT = fallbackResp, text, ct
+				// 回退没有 HTML 时保留首次取得的源码
+				if html != "" {
+					rawHTML = html
+				}
 			}
 		}
 	}
@@ -595,7 +599,10 @@ func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *web
 
 		switch {
 		case strings.HasPrefix(ct, "text/html") || looksLikeHTMLBody(part.Content):
-			rawHTMLs = append(rawHTMLs, part.Content)
+			// 声明为纯文本的段不算 HTML 源码,即使内容形似标签(如 <brad@example.com>)
+			if !strings.HasPrefix(ct, "text/plain") {
+				rawHTMLs = append(rawHTMLs, part.Content)
+			}
 			if cleaned := sanitizePreview(part.Content); cleaned != "" {
 				htmlTexts = append(htmlTexts, cleaned)
 			}

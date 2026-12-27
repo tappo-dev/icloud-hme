@@ -36,6 +36,7 @@ export default function InboxPage() {
   const [retryKey, setRetryKey] = useState(0)
   const [detailTarget, setDetailTarget] = useState<InboxMessage | null>(null)
   const [detail, setDetail] = useState<FullMessage | null>(null)
+  const [showSource, setShowSource] = useState(false)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
   const [deleteFor, setDeleteFor] = useState<InboxMessage | null>(null)
@@ -64,6 +65,7 @@ export default function InboxPage() {
     const seq = ++detailSeqRef.current
     setDetailTarget(message)
     setDetail(null)
+    setShowSource(false)
     setDetailError('')
     setDetailLoading(true)
     try {
@@ -222,6 +224,9 @@ export default function InboxPage() {
 
   const activeMessage = detail ?? detailTarget
   const displayBody = detail ? (detail.body || detail.preview || '') : ''
+  const htmlSource = detail?.html ?? ''
+  const viewingSource = showSource && htmlSource !== ''
+  const shownContent = viewingSource ? htmlSource : displayBody
   const detectedCode = useMemo(
     () => (detail ? extractVerificationCode(detail.subject || '', displayBody) : null),
     [detail, displayBody],
@@ -420,7 +425,18 @@ export default function InboxPage() {
                 </button>
               </div>
             )}
-            <pre className="mail-body">{displayBody || '无正文'}</pre>
+            {htmlSource && (
+              <div className="mail-view-switch" role="group" aria-label="正文显示方式">
+                <button type="button" aria-pressed={!viewingSource} onClick={() => setShowSource(false)}>
+                  纯文本
+                </button>
+                <button type="button" aria-pressed={viewingSource} onClick={() => setShowSource(true)}>
+                  HTML 源码
+                </button>
+              </div>
+            )}
+            {/* 源码来自不可信邮件:只作为文本节点输出,不得改为 HTML 渲染 */}
+            <pre className={viewingSource ? 'mail-body mail-source' : 'mail-body'}>{shownContent || '无正文'}</pre>
           </>
         )}
         <div className="form-actions">
@@ -429,12 +445,14 @@ export default function InboxPage() {
               重试
             </button>
           )}
-          {displayBody && (
+          {shownContent && (
             <button
               type="button"
-              onClick={() => void handleCopy(displayBody, '已复制邮件正文')}
+              onClick={() =>
+                void handleCopy(shownContent, viewingSource ? '已复制 HTML 源码' : '已复制邮件正文')
+              }
             >
-              复制正文
+              {viewingSource ? '复制 HTML 源码' : '复制正文'}
             </button>
           )}
           {activeMessage && (

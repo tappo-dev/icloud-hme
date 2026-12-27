@@ -343,6 +343,33 @@ describe('InboxPage', () => {
     })
   })
 
+  it('可切换查看 HTML 源码,源码只作为文本显示不渲染', async () => {
+    const source = '<p>Hi</p><a href="https://example.com/verify?a=1&amp;b=2">Verify</a><img src=x onerror=alert(1)>'
+    server.use(
+      http.get('/api/accounts', () => HttpResponse.json({ success: true, data: accounts })),
+      http.get('/api/inbox', () => HttpResponse.json({ success: true, data: inboxResult })),
+      http.get('/api/inbox/:messageId', () =>
+        HttpResponse.json({
+          success: true,
+          data: { ...inboxResult.messages[0], body: 'Hi Verify', html: source, content_type: 'text/html' },
+        }),
+      ),
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: '主题一' }))
+    expect(await screen.findByText('Hi Verify')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'HTML 源码' }))
+    expect(screen.getByText(source)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '复制 HTML 源码' })).toBeInTheDocument()
+    expect(document.querySelector('img')).toBeNull()
+    expect(document.querySelector('a[href^="https://example.com"]')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: '纯文本' }))
+    expect(screen.getByText('Hi Verify')).toBeInTheDocument()
+  })
+
   it('extractVerificationCode 只在验证码语境下提取有效验证码', () => {
     expect(
       extractVerificationCode('Your temporary ChatGPT verification code', 'Enter this code:\n\n482913\n'),

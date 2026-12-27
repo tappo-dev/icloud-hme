@@ -64,6 +64,8 @@ export interface InboxMessage {
 
 export interface FullMessage extends InboxMessage {
   body: string
+  /** 未清洗的 HTML 源码,只能按文本展示;纯文本邮件无此字段 */
+  html?: string
   content_type: string
 }
 

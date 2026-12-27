@@ -82,7 +82,7 @@ func TestWebMailGetMessageFetchesBodyWithoutMarkingRead(t *testing.T) {
 					"from": ["ChatGPT <noreply@openai.com>"],
 					"to": ["alias123@icloud.com"],
 					"parts": [
-						{"guid": "INBOX/4201/1", "content": "<html><head><style>.a{color:red}</style></head><body><p>Enter this temporary verification code:</p><p><b>482913</b></p></body></html>"}
+						{"guid": "INBOX/4201/1", "content": "<html><head><style>.a{color:red}</style></head><body><p>Enter this temporary verification code:</p><p><b>482913</b></p><a href=\"https://example.com/verify?a=1\">Verify</a></body></html>"}
 					]
 				}`)),
 			}, nil
@@ -104,6 +104,9 @@ func TestWebMailGetMessageFetchesBodyWithoutMarkingRead(t *testing.T) {
 	}
 	if !strings.Contains(msg.Body, "482913") || strings.Contains(msg.Body, "<style>") {
 		t.Fatalf("unexpected body: %q", msg.Body)
+	}
+	if !strings.Contains(msg.HTML, "<style>") || !strings.Contains(msg.HTML, `<a href="https://example.com/verify?a=1">`) {
+		t.Fatalf("raw HTML source was not preserved: %q", msg.HTML)
 	}
 }
 

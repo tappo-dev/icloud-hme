@@ -86,3 +86,34 @@ func TestReadBodyDecodesMultipartBase64AndHTMLFallback(t *testing.T) {
 		t.Fatalf("readBody(multipart html+attachment) = %q, %v", body2, err)
 	}
 }
+
+func TestReadBodyAndHTMLKeepsDecodedSource(t *testing.T) {
+	raw := strings.Join([]string{
+		"Content-Type: multipart/alternative; boundary=bnd123",
+		"",
+		"--bnd123",
+		"Content-Type: text/plain; charset=UTF-8",
+		"",
+		"Verify your email",
+		"--bnd123",
+		"Content-Type: text/html; charset=UTF-8",
+		"Content-Transfer-Encoding: quoted-printable",
+		"",
+		`<style>a{color:red}</style><a href=3D"https://example.com/verify?a=3D1&amp;b=3D=`,
+		`2">Verify</a>`,
+		"--bnd123--",
+		"",
+	}, "\r\n")
+	msg, err := stdmail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, rawHTML, err := readBodyAndHTML(msg)
+	if err != nil || body != "Verify your email" {
+		t.Fatalf("body = %q, %v", body, err)
+	}
+	want := `<style>a{color:red}</style><a href="https://example.com/verify?a=1&amp;b=2">Verify</a>`
+	if rawHTML != want {
+		t.Fatalf("rawHTML = %q, want %q", rawHTML, want)
+	}
+}

@@ -301,6 +301,20 @@ GET /api/inbox?account_id=acc_1&alias=xyz123@icloud.com&limit=20&days=7
 
 `method` 为 `imap` 或 `web_api`。IMAP 路径支持服务端按收件人搜索；Web API 路径拉取后本地过滤。
 
+#### 读取单封邮件
+
+```http
+GET /api/inbox/{message_id}?account_id=acc_1&method=imap
+```
+
+- `message_id` 为列表返回的 `id`（需 URL 编码），`method` 传列表返回的 `method`
+- 除列表字段外还返回：
+  - `body`：清洗后的纯文本正文
+  - `html`：已解码、未清洗的 HTML 源码，可用于提取 `<a href>` 等；纯文本邮件无此字段
+  - `content_type`：正文类型
+
+`html` 来自不可信邮件，请只当作文本处理，不要直接渲染。`href` 中的 `&amp;` 等实体需自行反转义。
+
 ### 14. 列出别名
 
 ```http

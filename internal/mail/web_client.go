@@ -368,11 +368,14 @@ func (c *WebClient) GetMessage(threadID string) (*FullMessage, error) {
 		return nil, err
 	}
 
-	bodyText, chosenCT := extractWebBody(meta.Parts, partIDs, msgResp)
+	bodyText, chosenCT, rawHTML := extractWebBody(meta.Parts, partIDs, msgResp)
 	if bodyText == "" && guessed {
 		if fallbackResp, ferr := c.fetchMessageParts(meta.UID, folder, []string{"2.1"}); ferr == nil {
-			msgResp = fallbackResp
-			bodyText, chosenCT = extractWebBody(meta.Parts, []string{"2.1"}, fallbackResp)
+			text, ct, html := extractWebBody(meta.Parts, []string{"2.1"}, fallbackResp)
+			// 回退也没有内容时保留首次结果(如只含图片的 HTML)
+			if text != "" || html != "" {
+				msgResp, bodyText, chosenCT, rawHTML = fallbackResp, text, ct, html
+			}
 		}
 	}
 
@@ -418,6 +421,7 @@ func (c *WebClient) GetMessage(threadID string) (*FullMessage, error) {
 			Preview: bodyText,
 		},
 		Body:        bodyText,
+		HTML:        rawHTML,
 		ContentType: chosenCT,
 	}, nil
 }
@@ -556,9 +560,10 @@ func selectWebBodyParts(parts []webMessagePart) ([]string, bool) {
 	return []string{"1"}, true
 }
 
-func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *webMessageGetResp) (string, string) {
+// extractWebBody 返回清洗后的正文、正文类型,以及未清洗的 HTML 源码(无 HTML part 时为空)。
+func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *webMessageGetResp) (text, contentType, rawHTML string) {
 	if resp == nil || len(resp.Parts) == 0 {
-		return "", ""
+		return "", "", ""
 	}
 	typeByID := make(map[string]string, len(metaParts))
 	for _, mp := range metaParts {
@@ -567,7 +572,7 @@ func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *web
 		}
 	}
 
-	var plainTexts, htmlTexts, otherTexts []string
+	var plainTexts, htmlTexts, otherTexts, rawHTMLs []string
 	for i, part := range resp.Parts {
 		if strings.TrimSpace(part.Content) == "" {
 			continue
@@ -590,6 +595,7 @@ func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *web
 
 		switch {
 		case strings.HasPrefix(ct, "text/html") || looksLikeHTMLBody(part.Content):
+			rawHTMLs = append(rawHTMLs, part.Content)
 			if cleaned := sanitizePreview(part.Content); cleaned != "" {
 				htmlTexts = append(htmlTexts, cleaned)
 			}
@@ -604,16 +610,17 @@ func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *web
 		}
 	}
 
+	rawHTML = strings.Join(rawHTMLs, "\n\n")
 	if len(plainTexts) > 0 {
-		return strings.Join(plainTexts, "\n\n"), "text/plain"
+		return strings.Join(plainTexts, "\n\n"), "text/plain", rawHTML
 	}
 	if len(htmlTexts) > 0 {
-		return strings.Join(htmlTexts, "\n\n"), "text/html"
+		return strings.Join(htmlTexts, "\n\n"), "text/html", rawHTML
 	}
 	if len(otherTexts) > 0 {
-		return strings.Join(otherTexts, "\n\n"), "text/plain"
+		return strings.Join(otherTexts, "\n\n"), "text/plain", rawHTML
 	}
-	return "", ""
+	return "", "", rawHTML
 }
 
 func looksLikeHTMLBody(raw string) bool {

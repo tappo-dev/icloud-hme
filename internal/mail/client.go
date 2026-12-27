@@ -41,6 +41,7 @@ type Message struct {
 type FullMessage struct {
 	Message
 	Body        string `json:"body"`
+	HTML        string `json:"html,omitempty"` // 未清洗的 HTML 源码;纯文本邮件为空。不可信内容,只能按文本展示
 	ContentType string `json:"content_type"`
 }
 
@@ -412,8 +413,9 @@ func (c *Client) GetFull(uid uint32) (*FullMessage, error) {
 			continue
 		}
 		if em, err := mail.ReadMessage(r); err == nil {
-			body, _ := readBody(em)
+			body, rawHTML, _ := readBodyAndHTML(em)
 			full.Body = body
+			full.HTML = rawHTML
 			full.Preview = body
 			full.ContentType = em.Header.Get("Content-Type")
 			break
@@ -513,24 +515,30 @@ func decodeHeader(s string) string {
 
 // readBody 读取邮件正文,递归解析 multipart,优先 text/plain,其次从 HTML 提取纯文本。
 func readBody(msg *mail.Message) (string, error) {
-	plain, htmlText, err := extractMIMEBody(
+	body, _, err := readBodyAndHTML(msg)
+	return body, err
+}
+
+// readBodyAndHTML 在 readBody 的基础上额外返回已解码但未清洗的 HTML 源码。
+func readBodyAndHTML(msg *mail.Message) (body, rawHTML string, err error) {
+	plain, htmlText, rawHTML, err := extractMIMEBody(
 		msg.Header.Get("Content-Type"),
 		msg.Header.Get("Content-Transfer-Encoding"),
 		msg.Body,
 		0,
 	)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if plain != "" {
-		return plain, nil
+		return plain, rawHTML, nil
 	}
-	return htmlText, nil
+	return htmlText, rawHTML, nil
 }
 
-func extractMIMEBody(contentType, transferEncoding string, r io.Reader, depth int) (plain, htmlText string, err error) {
+func extractMIMEBody(contentType, transferEncoding string, r io.Reader, depth int) (plain, htmlText, rawHTML string, err error) {
 	if depth > 8 {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	mediaType, params, parseErr := mime.ParseMediaType(contentType)
 	if parseErr != nil {
@@ -545,10 +553,10 @@ func extractMIMEBody(contentType, transferEncoding string, r io.Reader, depth in
 			boundary = params["boundary"]
 		}
 		if boundary == "" {
-			return "", "", nil
+			return "", "", "", nil
 		}
 		mr := multipart.NewReader(r, boundary)
-		var plains, htmls []string
+		var plains, htmls, rawHTMLs []string
 		for {
 			part, nextErr := mr.NextPart()
 			if nextErr == io.EOF {
@@ -562,7 +570,7 @@ func extractMIMEBody(contentType, transferEncoding string, r io.Reader, depth in
 				_ = part.Close()
 				continue
 			}
-			pPlain, pHTML, _ := extractMIMEBody(
+			pPlain, pHTML, pRawHTML, _ := extractMIMEBody(
 				part.Header.Get("Content-Type"),
 				part.Header.Get("Content-Transfer-Encoding"),
 				part,
@@ -575,21 +583,24 @@ func extractMIMEBody(contentType, transferEncoding string, r io.Reader, depth in
 			if pHTML != "" {
 				htmls = append(htmls, pHTML)
 			}
+			if pRawHTML != "" {
+				rawHTMLs = append(rawHTMLs, pRawHTML)
+			}
 		}
-		return strings.Join(plains, "\n\n"), strings.Join(htmls, "\n\n"), nil
+		return strings.Join(plains, "\n\n"), strings.Join(htmls, "\n\n"), strings.Join(rawHTMLs, "\n\n"), nil
 	}
 
 	raw, err := decodeTransferAndCharset(r, transferEncoding, params["charset"])
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	switch {
 	case mediaType == "text/html":
-		return "", sanitizePreview(raw), nil
+		return "", sanitizePreview(raw), raw, nil
 	case mediaType == "" || mediaType == "text/plain":
-		return sanitizePlainPreview(raw), "", nil
+		return sanitizePlainPreview(raw), "", "", nil
 	default:
-		return "", "", nil
+		return "", "", "", nil
 	}
 }
 

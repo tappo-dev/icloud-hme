@@ -22,10 +22,10 @@ func TestExtractWebBodyHTMLSourceByPartType(t *testing.T) {
 		wantBody string
 		wantCT   string
 	}{
-		// body 与 content_type 固定现有行为:命中 HTML 特征的纯文本仍按 HTML 清洗。
-		{"纯文本含 <br 字样", []part{{"text/plain", plain}}, "", "联系", "text/html"},
-		{"纯文本类型带参数且大小写不同", []part{{"Text/Plain; charset=UTF-8", plain}}, "", "联系", "text/html"},
-		{"纯文本与 HTML 并存", []part{{"text/plain", plain}, {"text/html", html}}, html, "联系\n\nHi link", "text/html"},
+		// 声明为 text/plain 的段一律按纯文本处理,与 IMAP 路径一致。
+		{"纯文本含 <br 字样", []part{{"text/plain", plain}}, "", plain, "text/plain"},
+		{"纯文本类型带参数且大小写不同", []part{{"Text/Plain; charset=UTF-8", plain}}, "", plain, "text/plain"},
+		{"纯文本与 HTML 并存", []part{{"text/plain", plain}, {"text/html", html}}, html, plain, "text/plain"},
 		{"HTML 类型带参数", []part{{"TEXT/HTML; charset=UTF-8", html}}, html, "Hi link", "text/html"},
 		{"无类型按内容判断", []part{{"", html}}, html, "Hi link", "text/html"},
 		{"其他类型按内容判断", []part{{"application/octet-stream", html}}, html, "Hi link", "text/html"},

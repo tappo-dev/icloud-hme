@@ -598,17 +598,15 @@ func extractWebBody(metaParts []webMessagePart, requestedIDs []string, resp *web
 		}
 
 		switch {
-		case strings.HasPrefix(ct, "text/html") || looksLikeHTMLBody(part.Content):
-			// 声明为纯文本的段不算 HTML 源码,即使内容形似标签(如 <brad@example.com>)
-			if !strings.HasPrefix(ct, "text/plain") {
-				rawHTMLs = append(rawHTMLs, part.Content)
-			}
-			if cleaned := sanitizePreview(part.Content); cleaned != "" {
-				htmlTexts = append(htmlTexts, cleaned)
-			}
+		// 声明为纯文本的段不按内容猜测,避免把 <brad@example.com> 之类当成标签
 		case strings.HasPrefix(ct, "text/plain"):
 			if cleaned := sanitizePlainPreview(part.Content); cleaned != "" {
 				plainTexts = append(plainTexts, cleaned)
+			}
+		case strings.HasPrefix(ct, "text/html") || looksLikeHTMLBody(part.Content):
+			rawHTMLs = append(rawHTMLs, part.Content)
+			if cleaned := sanitizePreview(part.Content); cleaned != "" {
+				htmlTexts = append(htmlTexts, cleaned)
 			}
 		default:
 			if cleaned := sanitizePreview(part.Content); cleaned != "" {
